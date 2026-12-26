@@ -1,0 +1,33 @@
+diff --git a/ignition/parameters.py b/ignition/parameters.py
+index 5f6687e39f0efe744102c131b76092ac7560a271..02a23c292d602a08039a42df6d90c52774fa0205 100644
+--- a/ignition/parameters.py
++++ b/ignition/parameters.py
+@@ -1066,7 +1066,10 @@ class SpeculationParameters(ParameterGroup):
+     @property
+     def widths(self) -> tuple[int, ...]:
+         """Verification widths: full integer range for packed rounds, geometric sparse steps for rectangular."""
+-        if self.packed_verification:
++        import os
++
++        dense_widths = os.getenv("IGNITION_DENSE_SPECULATIVE_WIDTHS", "0").strip().lower() in ("1", "true", "on", "yes")
++        if self.packed_verification or dense_widths:
+             return tuple(range(1, self.draft_tokens + 2))
+         from ignition.components.capacity import sparse_speculative_widths
+ 
+diff --git a/ignition/planning.py b/ignition/planning.py
+index 0dd6789e69b035d9ad3cbacb196b2f99008badd1..79ad08bb29aadfc89121c2ad28f5c17bd470e8e6 100644
+--- a/ignition/planning.py
++++ b/ignition/planning.py
+@@ -38,9 +38,9 @@ MINIMUM_REQUEST_TOKENS = 8192
+ # Each exchange can retain prompt and terminal checkpoints; snapshot slots have
+ # virtual capacity for about four recent exchanges per concurrent request.
+ CACHE_STATES_PER_REQUEST = 8
+-SUPPORTED_CAPABILITIES = ((8, 7), (10, 3), (11, 0), (12, 0), (12, 1))
+-ENGINE_CAPABILITIES = (*SUPPORTED_CAPABILITIES, (8, 9))
+-SUPPORTED_ARCHITECTURES = "SM87, SM103, SM110, SM120, or SM121"
++SUPPORTED_CAPABILITIES = ((8, 9), (10, 3), (11, 0), (12, 0), (12, 1))
++ENGINE_CAPABILITIES = (*SUPPORTED_CAPABILITIES, (8, 7))
++SUPPORTED_ARCHITECTURES = "SM89, SM103, SM110, SM120, or SM121"
+ _GIB = 1 << 30
+ 
+ 

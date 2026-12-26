@@ -1,0 +1,16 @@
+Agent-Venus SM89 TP2 deployment and tuning scripts
+Copyright 2026 bluewowo and contributors
+
+This community port contains modifications to the following projects.
+The exact revisions and resulting source trees are listed in sources.lock.
+See patches/*.NOTICE and the license headers in the corresponding trees.
+
+NVIDIA/hyperflare-inference (Ignition, Heliopause, runtime and core tooling)
+local-inference-lab/hyperflare-recipes (model recipes and components)
+local-inference-lab/flashinfer (FlashInfer and embedded b12x)
+bluewowo/flare-hy4flash-sm89 (HyperFlare runtime fork)
+
+The Ada work incorporates community SM89 adaptations including work by
+hughmadden. Model weights, pretrained tokenizer assets, private signing
+credentials and compiled cores are not distributed with this repository.
+The model is independently provided and licensed by inclusionAI.

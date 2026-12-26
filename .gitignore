@@ -1,0 +1,14 @@
+.work/
+.venv/
+__pycache__/
+*.pyc
+*.pem
+*.key
+*.safetensors
+*.pt
+*.cubin
+*.so
+*.log
+.env*
+development-publisher.json
+trust.toml*

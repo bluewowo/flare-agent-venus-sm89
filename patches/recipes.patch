@@ -1,0 +1,1473 @@
+diff --git a/hyperflare_recipes/components/gated_delta.py b/hyperflare_recipes/components/gated_delta.py
+index 635bebbcec06260d2e2612531f933e54d54b278a..5e4c0cf0a015b362f103a093dd2c954a635e03db 100644
+--- a/hyperflare_recipes/components/gated_delta.py
++++ b/hyperflare_recipes/components/gated_delta.py
+@@ -712,6 +712,9 @@ class PreparedGDN:
+                 checkpoint_export=checkpoint_export,
+                 null_state_index=0,
+                 recurrence_policy="sequential_k1",
++                # Agent-Venus SM89 cannot issue the SM90+ mbarrier fence in the BF16 chunk pipeline.
++                intermediate_dtype=(torch.float32 if torch.cuda.get_device_capability(self.device) == (8, 9)
++                                    else torch.bfloat16),
+             )
+             q, k, v = scratch.convolved_qkv.split(
+                 (self.key_heads * 128, self.key_heads * 128, self.v_dim), dim=-1
+diff --git a/hyperflare_recipes/components/linear.py b/hyperflare_recipes/components/linear.py
+index 9c96c0f49dd904560f7bbbc6db567b42d2ee93d8..95f7bb4bf81f8d4dc1b9c352e0407f151396432f 100644
+--- a/hyperflare_recipes/components/linear.py
++++ b/hyperflare_recipes/components/linear.py
+@@ -15,6 +15,7 @@ from b12x.gemm import bf16_gemv, blockscaled
+ from b12x.preparation import PreparationSession, PreparedCall
+ 
+ from hyperflare_recipes.components import decode_gemv, sm103_projection
++from hyperflare_recipes.components import sm89_prefill_fp8_dense as sm89_fp8_dense
+ from ignition.preparation.examples import declaration_tensor
+ from hyperflare_recipes.fixtures import bf16_gemv as bf16_fixtures
+ from hyperflare_recipes.fixtures import blockscaled_gemm as gemm_fixtures
+@@ -284,6 +285,12 @@ class UnquantizedProjection:
+ 
+             return PreparedCall(run=_run)
+ 
++        self._sm89_fp8_prefill = (
++            self.alpha == 1.0
++            and not self.dense
++            and not self.fused
++            and sm89_fp8_dense.sm89_bf16_prefill_eligible(source, weight, output, name=name)
++        )
+         declare(session, (self.plan.request(
+             name=name,
+             prepare_call=_prepare_call,
+@@ -335,6 +342,8 @@ class UnquantizedProjection:
+     def run_into(self, source: torch.Tensor, output: torch.Tensor, *, weight: torch.Tensor | None = None) -> torch.Tensor:
+         """Launch the selected projection into ``output`` on the current stream."""
+         rhs = self.weight if weight is None else weight
++        if getattr(self, "_sm89_fp8_prefill", False):
++            return sm89_fp8_dense.sm89_bf16_linear_fp8(source, rhs, self.bias, out=output)
+         if self.dense:
+             sm103_projection.dense_out(source, rhs, output, self.plan.handle)
+             return output
+@@ -533,6 +542,17 @@ class QuantizedProjection:
+                 self.encoded = mxfp8.dense_rows_from_bases(*self.encoded_bases)
+                 if self.encoded.values.shape != source.shape or self.encoded.values.device != source.device:
+                     raise ValueError("prepared MXFP8 activation rows must match their BF16 producer")
++            self._sm89_fp8_prefill = (
++                not self.sm103
++                and not self.strided_a
++                and isinstance(weight, MXFP8LinearWeight)
++                and bias is None
++                and sm89_fp8_dense.sm89_mxfp8_prefill_eligible(
++                    source, weight.in_features, weight.padded_in_features, weight.out_features, output, name=name
++                )
++            )
++            self._sm89_mx_in = int(weight.in_features)
++            self._sm89_mx_pk = int(weight.padded_in_features)
+             encoded = self.encoded
+             packed = weight.weight
+             self.parts = packed.values, mxfp8.dense_scale_storage(packed.scale_mma), None
+@@ -636,6 +656,21 @@ class QuantizedProjection:
+             # Operators receive UE8M0 scales as bytes, as b12x's own packed operators do.
+             scales = scales.view(torch.uint8)
+         self.parts = values, scales, gain
++        self._sm89_fp8_prefill = (
++            not self.sm103
++            and isinstance(weight, MXFP8LinearWeight)
++            and source_activation == "identity"
++            and sm89_fp8_dense.sm89_mxfp8_prefill_eligible(
++                source, weight.in_features, weight.padded_in_features, weight.out_features, output, name=name
++            )
++        )
++        if self._sm89_fp8_prefill:
++            from b12x.gemm.blockscaled._a16 import scale_storage as _b12x_scale_storage
++            self._sm89_mx_w = values.view(torch.uint8)
++            self._sm89_mx_s = _b12x_scale_storage(scales, weight.out_features, weight.padded_in_features, 32)
++            self._sm89_mx_lin = 1 if scales.ndim == 3 else 0
++            self._sm89_mx_in = int(weight.in_features)
++            self._sm89_mx_pk = int(weight.padded_in_features)
+         # Packing can replace the checkpoint storage, including integer payloads
+         # and byte-encoded scales. Their bits must not become export dependencies.
+         planes = (*self.parts, self.activation_scale)
+@@ -736,6 +771,27 @@ class QuantizedProjection:
+             from b12x import gemm
+             from b12x.quantization import mxfp8
+ 
++            if getattr(self, "_sm89_fp8_prefill", False):
++                if weight is None:
++                    w_values, w_scales = self.parts[0], self.parts[1]
++                else:
++                    packed = weight.weight
++                    w_values = packed.values
++                    w_scales = mxfp8_scale_mma_storage(packed.scale_mma)
++                if self.quantizer_plan is not None and not prequantized:
++                    return sm89_fp8_dense.sm89_mxfp8_linear_fp8(
++                        source, w_values.view(torch.uint8), w_scales, 0,
++                        self._sm89_mx_in, self._sm89_mx_pk, self.bias, out=output,
++                    )
++                bases = encoded_bases if encoded_bases is not None else self.encoded_bases
++                if bases is None:
++                    raise ValueError("prequantized fast path requires encoded activation bases")
++                return sm89_fp8_dense.sm89_mxfp8_prequant_linear_fp8(
++                    bases[0].view(torch.uint8), bases[2], 0,
++                    w_values.view(torch.uint8), w_scales, 0,
++                    self._sm89_mx_in, self._sm89_mx_pk, self.bias, out=output,
++                )
++
+             if encoded_bases is None:
+                 if prequantized:
+                     raise ValueError("prequantized=True requires caller-supplied encoded_bases")
+@@ -762,6 +818,11 @@ class QuantizedProjection:
+             raise ValueError("encoded_bases requires a prepared MXFP8 activation projection")
+         if prequantized:
+             raise ValueError("prequantized=True requires a prepared MXFP8 activation projection")
++        if getattr(self, "_sm89_fp8_prefill", False) and weight is None:
++            return sm89_fp8_dense.sm89_mxfp8_linear_fp8(
++                source, self._sm89_mx_w, self._sm89_mx_s, self._sm89_mx_lin,
++                self._sm89_mx_in, self._sm89_mx_pk, self.bias, out=output,
++            )
+         if self.sm103:
+             if weight is None:
+                 values, scales, gain = self.parts
+diff --git a/hyperflare_recipes/components/sm89.py b/hyperflare_recipes/components/sm89.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6434014e01a8eb5003ac6db9dba183147fee7a3
+--- /dev/null
++++ b/hyperflare_recipes/components/sm89.py
+@@ -0,0 +1,18 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""Compute capability detection for SM89 (Ada Lovelace) operators."""
++
++import torch
++
++CAPABILITY = (8, 9)
++
++
++def is_sm89(device) -> bool:
++    """Whether ``device`` is a CUDA device of compute capability 8.9."""
++    device = torch.device(device)
++    if device.type != "cuda":
++        return False
++    index = torch.cuda.current_device() if device.index is None else device.index
++    return torch.cuda.get_device_capability(index) == CAPABILITY
+diff --git a/hyperflare_recipes/components/sm89_prefill_fp8_dense.py b/hyperflare_recipes/components/sm89_prefill_fp8_dense.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..053b94d55636d00c0ad8aefed0e6acb2bfc04645
+--- /dev/null
++++ b/hyperflare_recipes/components/sm89_prefill_fp8_dense.py
+@@ -0,0 +1,637 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""SM89 (Ada / RTX 4090 unlocked) Prefill-only FP8 Dense GEMM fast path (V2).
++
++Gated by ``SM89_PREFILL_FP8_DENSE=1`` (default off).
++Targets large-M prefill dense projections (M >= 256, K >= 512, K % 128 == 0)
++without altering permanent weight storage or decode/verify execution:
++
++V2 upgrades over V1:
++1. Single-pass vectorized rowwise FP8 quantizers (BF16 & MXFP8 -> FP8e4m3fn),
++   eliminating the second DRAM read on K <= 8192.
++2. Expanded hybrid cuBLASLt FP8 (use_fast_accum=True, out=out) to K >= 3072,
++   N >= 1536 for BOTH BF16 (o_proj, gate_proj) and MXFP8 (qkv_a, down_proj,
++   shared_gate_up), while keeping K < 3072 (q_b, shared_down, up_proj) on
++   full-FP32-acc Triton K=128 FP8.
++3. Lowered BF16 prefill threshold (14G -> 9G) to capture all 41 shared_down
++   layers (4096x3072x768 = 9.66G, 1.26x faster than BF16).
++4. Zero-leak traced scratch buffers: temporary aq/as_/wq/ws/out tensors are
++   allocated outside custom_op and passed via mutates_args so TorchInductor
++   reuses them across all layers (reclaiming ~334 MiB/GPU of graph pool VRAM).
++"""
++
++from __future__ import annotations
++
++import os
++import torch
++import triton
++import triton.language as tl
++
++from b12x.gemm.blockscaled._quantize import _scale_offset
++
++
++def sm89_prefill_fp8_dense_enabled() -> bool:
++    raw = os.environ.get("SM89_PREFILL_FP8_DENSE", "0").strip().lower()
++    return raw in ("1", "true", "yes", "on")
++
++
++def sm89_prefill_fp8_min_m() -> int:
++    raw = os.environ.get("SM89_PREFILL_FP8_MIN_M", "256").strip()
++    return max(64, int(raw)) if raw else 256
++
++
++def sm89_prefill_fp8_min_rowwise_k() -> int:
++    raw = os.environ.get("SM89_PREFILL_FP8_MIN_ROWWISE_K", "2048").strip()
++    return max(256, int(raw)) if raw else 2048
++
++
++def _is_excluded_name(name: str) -> bool:
++    nl = (name or "").lower()
++    if any(t in nl for t in ("router", "lm_head", "indexer", "idx_", "decay", "beta")):
++        return True
++    if nl.endswith(".gate") or nl.endswith("proj_gate"):
++        return True
++    return False
++
++
++def sm89_prefill_fp8_mode() -> str:
++    """hybrid (default, cuBLASLt rowwise fast_accum for K>=3072) or k128 (full FP32 acc)."""
++    raw = os.environ.get("SM89_PREFILL_FP8_DENSE_MODE", "hybrid").strip().lower()
++    return raw if raw in ("k128", "hybrid") else "hybrid"
++
++
++def sm89_bf16_prefill_eligible(
++    source: torch.Tensor,
++    weight: torch.Tensor,
++    output: torch.Tensor,
++    name: str = "",
++) -> bool:
++    if not sm89_prefill_fp8_dense_enabled():
++        return False
++    if _is_excluded_name(name):
++        return False
++    if source.device.type != "cuda":
++        return False
++    if torch.cuda.get_device_capability(source.device) != (8, 9):
++        return False
++    if source.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
++        return False
++    if not (source.is_contiguous() and weight.is_contiguous()):
++        return False
++    if weight.ndim != 2:
++        return False
++    rows = source.numel() // source.shape[-1]
++    n, k = int(weight.shape[0]), int(weight.shape[1])
++    if rows < sm89_prefill_fp8_min_m():
++        return False
++    if k < 512 or (k % 128) != 0 or n < 768:
++        return False
++    if rows * n * k < 9_000_000_000:
++        return False
++    return True
++
++
++def sm89_mxfp8_prefill_eligible(
++    source: torch.Tensor,
++    in_features: int,
++    padded_in_features: int,
++    out_features: int,
++    output: torch.Tensor,
++    name: str = "",
++) -> bool:
++    if not sm89_prefill_fp8_dense_enabled():
++        return False
++    if _is_excluded_name(name):
++        return False
++    if source.device.type != "cuda":
++        return False
++    if torch.cuda.get_device_capability(source.device) != (8, 9):
++        return False
++    if source.dtype != torch.bfloat16 or output.dtype != torch.bfloat16:
++        return False
++    if not source.is_contiguous():
++        return False
++    rows = source.numel() // source.shape[-1]
++    if rows < sm89_prefill_fp8_min_m():
++        return False
++    if in_features < 512 or (in_features % 128) != 0 or out_features < 512:
++        return False
++    if padded_in_features < in_features or (padded_in_features % 32) != 0:
++        return False
++    if rows * out_features * in_features < 6_000_000_000:
++        return False
++    return True
++
++
++@triton.jit
++def _quant_k128_bf16_kernel(
++    x_ptr,
++    q_ptr,
++    s_ptr,
++    M,
++    K: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++):
++    pid_m = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rk = pid_k * 128 + tl.arange(0, 128)
++    mask = rm[:, None] < M
++    x = tl.load(x_ptr + rm[:, None].to(tl.int64) * K + rk[None, :], mask=mask, other=0.0).to(tl.float32)
++    amax = tl.max(tl.abs(x), axis=1)
++    scale = tl.maximum(amax / 448.0, 1e-12)
++    q = (x / scale[:, None]).to(tl.float8e4nv)
++    tl.store(q_ptr + rm[:, None].to(tl.int64) * K + rk[None, :], q, mask=mask)
++    tl.store(s_ptr + rm.to(tl.int64) * (K // 128) + pid_k, scale, mask=rm < M)
++
++
++@triton.jit
++def _mxfp8_to_k128_kernel(
++    w_ptr,
++    s_ptr,
++    out_q_ptr,
++    out_s_ptr,
++    N,
++    linear_scales,
++    K: tl.constexpr,
++    W_K: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    pid_k128 = tl.program_id(1)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    r_mask = rn < N
++    g = pid_k128 * 4 + tl.arange(0, 4)
++    stride_sf_k: tl.constexpr = W_K // 32
++    s_off = tl.where(
++        linear_scales != 0,
++        rn[:, None].to(tl.int64) * stride_sf_k + g[None, :],
++        _scale_offset(rn[:, None].to(tl.int64), g[None, :], stride_sf_k),
++    )
++    e_u8 = tl.load(s_ptr + s_off, mask=r_mask[:, None], other=127).to(tl.uint32)
++    sc32 = tl.where(
++        e_u8 == 0,
++        tl.full(e_u8.shape, 2.0**-127, tl.float32),
++        (e_u8 << 23).to(tl.float32, bitcast=True),
++    )
++    k_offs = pid_k128 * 128 + tl.arange(0, 4)[None, :, None] * 32 + tl.arange(0, 32)[None, None, :]
++    w_f32 = tl.load(
++        w_ptr + rn[:, None, None].to(tl.int64) * W_K + k_offs,
++        mask=r_mask[:, None, None],
++        other=0.0,
++    ).to(tl.float32)
++    val = tl.reshape(w_f32 * sc32[:, :, None], (BLOCK_N, 128))
++    amax = tl.max(tl.abs(val), axis=1)
++    sc128 = tl.maximum(amax / 448.0, 1e-12)
++    q128 = (val / sc128[:, None]).to(tl.float8e4nv)
++    tl.store(
++        out_q_ptr + rn[:, None].to(tl.int64) * K + pid_k128 * 128 + tl.arange(0, 128)[None, :],
++        q128,
++        mask=r_mask[:, None],
++    )
++    tl.store(
++        out_s_ptr + rn.to(tl.int64) * (K // 128) + pid_k128,
++        sc128,
++        mask=r_mask,
++    )
++
++
++@triton.jit
++def _mxfp8_to_rowwise_1pass_kernel(
++    w_ptr,
++    s_ptr,
++    out_q_ptr,
++    out_s_ptr,
++    N,
++    linear_scales,
++    K: tl.constexpr,
++    W_K: tl.constexpr,
++    NG_PAD: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    stride_sf_k: tl.constexpr = W_K // 32
++    ng_real: tl.constexpr = K // 32
++    g = tl.arange(0, NG_PAD)
++    g_mask = g < ng_real
++    s_off = tl.where(
++        linear_scales != 0,
++        row * stride_sf_k + g,
++        _scale_offset(row, g, stride_sf_k),
++    )
++    e_u8 = tl.load(s_ptr + s_off, mask=g_mask, other=127).to(tl.uint32)
++    sc32 = tl.where(
++        e_u8 == 0,
++        tl.full(e_u8.shape, 2.0**-127, tl.float32),
++        (e_u8 << 23).to(tl.float32, bitcast=True),
++    )
++    k_offs = g[:, None] * 32 + tl.arange(0, 32)[None, :]
++    wf = tl.load(w_ptr + row * W_K + k_offs, mask=g_mask[:, None], other=0.0).to(tl.float32)
++    val = wf * sc32[:, None]
++    amax = tl.max(tl.abs(val))
++    sc = tl.maximum(amax / 448.0, 1e-12)
++    tl.store(out_s_ptr + row, sc)
++    q = (val * (1.0 / sc)).to(tl.float8e4nv)
++    tl.store(out_q_ptr + row * K + k_offs, q, mask=g_mask[:, None])
++
++
++@triton.jit
++def _gemm_k128_fp8_kernel(
++    a_ptr,
++    sa_ptr,
++    b_ptr,
++    sb_ptr,
++    c_ptr,
++    M,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    GROUP_M: tl.constexpr = 8,
++):
++    pid = tl.program_id(0)
++    num_pid_m = tl.cdiv(M, BLOCK_M)
++    num_pid_n = tl.cdiv(N, BLOCK_N)
++    num_pid_in_group = GROUP_M * num_pid_n
++    group_id = pid // num_pid_in_group
++    first_pid_m = group_id * GROUP_M
++    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
++    pid_m = first_pid_m + (pid % group_size_m)
++    pid_n = (pid % num_pid_in_group) // group_size_m
++
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    rk = tl.arange(0, 128)
++    KS: tl.constexpr = K // 128
++
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for k_idx in tl.range(0, KS, num_stages=3):
++        k0 = k_idx * 128
++        a = tl.load(a_ptr + rm[:, None].to(tl.int64) * K + k0 + rk[None, :], mask=rm[:, None] < M, other=0.0)
++        b = tl.load(b_ptr + rn[:, None].to(tl.int64) * K + k0 + rk[None, :], mask=rn[:, None] < N, other=0.0)
++        sa = tl.load(sa_ptr + rm.to(tl.int64) * KS + k_idx, mask=rm < M, other=0.0)
++        sb = tl.load(sb_ptr + rn.to(tl.int64) * KS + k_idx, mask=rn < N, other=0.0)
++        acc += tl.dot(a, tl.trans(b), out_dtype=tl.float32) * (sa[:, None] * sb[None, :])
++
++    tl.store(
++        c_ptr + rm[:, None].to(tl.int64) * N + rn[None, :],
++        acc.to(tl.bfloat16),
++        mask=(rm[:, None] < M) & (rn[None, :] < N),
++    )
++
++
++@triton.jit
++def _quant_rowwise_bf16_1pass_kernel(
++    x_ptr,
++    q_ptr,
++    s_ptr,
++    M,
++    K: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    rk = tl.arange(0, BLOCK_K)
++    mask = rk < K
++    x = tl.load(x_ptr + row * K + rk, mask=mask, other=0.0).to(tl.float32)
++    amax = tl.max(tl.abs(x), axis=0)
++    scale = tl.maximum(amax / 448.0, 1e-12)
++    tl.store(s_ptr + row, scale)
++    tl.store(q_ptr + row * K + rk, (x * (1.0 / scale)).to(tl.float8e4nv), mask=mask)
++
++
++@triton.jit
++def _quant_rowwise_bf16_2pass_kernel(
++    x_ptr,
++    q_ptr,
++    s_ptr,
++    M,
++    K: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    amax = 0.0
++    for k0 in range(0, K, BLOCK_K):
++        rk = k0 + tl.arange(0, BLOCK_K)
++        x = tl.load(x_ptr + row * K + rk, mask=rk < K, other=0.0).to(tl.float32)
++        amax = tl.maximum(amax, tl.max(tl.abs(x), axis=0))
++    scale = tl.maximum(amax / 448.0, 1e-12)
++    inv_s = 1.0 / scale
++    tl.store(s_ptr + row, scale)
++    for k0 in range(0, K, BLOCK_K):
++        rk = k0 + tl.arange(0, BLOCK_K)
++        x = tl.load(x_ptr + row * K + rk, mask=rk < K, other=0.0).to(tl.float32)
++        tl.store(q_ptr + row * K + rk, (x * inv_s).to(tl.float8e4nv), mask=rk < K)
++
++
++def _launch_quant_rowwise_bf16(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor) -> None:
++    M, K = int(x.shape[0]), int(x.shape[1])
++    if K <= 8192:
++        bk = triton.next_power_of_2(K)
++        nw = 8 if bk >= 4096 else 4
++        _quant_rowwise_bf16_1pass_kernel[(M,)](x, q, s, M, K=K, BLOCK_K=bk, num_warps=nw)
++    else:
++        _quant_rowwise_bf16_2pass_kernel[(M,)](x, q, s, M, K=K, BLOCK_K=4096, num_warps=8)
++
++
++def _launch_gemm_k128(
++    aq: torch.Tensor,
++    as_: torch.Tensor,
++    wq: torch.Tensor,
++    ws: torch.Tensor,
++    out: torch.Tensor,
++) -> None:
++    M, K = int(aq.shape[0]), int(aq.shape[1])
++    N = int(wq.shape[0])
++    if M >= 1024 and N >= 1024:
++        bm, bn, nw = 128, 128, 8
++    else:
++        bm, bn, nw = 64, 128, 4
++    grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
++    _gemm_k128_fp8_kernel[grid](
++        aq, as_, wq, ws, out,
++        M, N=N, K=K, BLOCK_M=bm, BLOCK_N=bn, num_warps=nw,
++    )
++
++
++def _use_rowwise_cublas(K: int, N: int, *, is_mxfp8: bool = False) -> bool:
++    if sm89_prefill_fp8_mode() != "hybrid":
++        return False
++    if (N % 16) != 0 or N < 1536:
++        return False
++    min_k = sm89_prefill_fp8_min_rowwise_k()
++    if is_mxfp8:
++        return min_k <= K <= 8192
++    return K >= min_k
++
++
++@torch.library.custom_op(
++    "flare::sm89_bf16_linear_fp8_v2",
++    mutates_args=("aq", "as_", "wq", "ws", "out"),
++)
++def _sm89_bf16_linear_fp8_v2_op(
++    x2d: torch.Tensor,
++    weight: torch.Tensor,
++    aq: torch.Tensor,
++    as_: torch.Tensor,
++    wq: torch.Tensor,
++    ws: torch.Tensor,
++    out: torch.Tensor,
++    use_rowwise: bool,
++) -> None:
++    M, K = int(x2d.shape[0]), int(x2d.shape[1])
++    N = int(weight.shape[0])
++    if use_rowwise:
++        _launch_quant_rowwise_bf16(x2d, aq, as_)
++        _launch_quant_rowwise_bf16(weight, wq, ws)
++        torch._scaled_mm(
++            aq, wq.T, scale_a=as_, scale_b=ws,
++            out_dtype=torch.bfloat16, use_fast_accum=True, out=out,
++        )
++    else:
++        _quant_k128_bf16_kernel[(triton.cdiv(M, 32), K // 128)](
++            x2d, aq, as_, M, K=K, BLOCK_M=32, num_warps=4
++        )
++        _quant_k128_bf16_kernel[(triton.cdiv(N, 32), K // 128)](
++            weight, wq, ws, N, K=K, BLOCK_M=32, num_warps=4
++        )
++        _launch_gemm_k128(aq, as_, wq, ws, out)
++
++
++@_sm89_bf16_linear_fp8_v2_op.register_fake
++def _fake_sm89_bf16_linear_fp8_v2_op(x2d, weight, aq, as_, wq, ws, out, use_rowwise):
++    pass
++
++
++def sm89_bf16_linear_fp8(
++    source: torch.Tensor,
++    weight: torch.Tensor,
++    bias: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    orig_shape = source.shape
++    K = int(weight.shape[1])
++    N = int(weight.shape[0])
++    x2d = source.reshape(-1, K).contiguous()
++    M = int(x2d.shape[0])
++    dev = source.device
++    use_rowwise = _use_rowwise_cublas(K, N, is_mxfp8=False)
++
++    aq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
++    wq = torch.empty((N, K), dtype=torch.float8_e4m3fn, device=dev)
++    if use_rowwise:
++        as_ = torch.empty((M, 1), dtype=torch.float32, device=dev)
++        ws = torch.empty((1, N), dtype=torch.float32, device=dev)
++    else:
++        as_ = torch.empty((M, K // 128), dtype=torch.float32, device=dev)
++        ws = torch.empty((N, K // 128), dtype=torch.float32, device=dev)
++    direct = out is not None and bias is None and out.dtype == torch.bfloat16 and out.is_contiguous() and out.numel() == M * N
++    out2d = out.view(M, N) if direct else torch.empty((M, N), dtype=torch.bfloat16, device=dev)
++
++    torch.ops.flare.sm89_bf16_linear_fp8_v2(x2d, weight, aq, as_, wq, ws, out2d, use_rowwise)
++    if direct:
++        return out
++    if bias is not None:
++        out2d = out2d + bias
++    if out is not None:
++        out.copy_(out2d.view(out.shape))
++        return out
++    return out2d.view(*orig_shape[:-1], N)
++
++
++@torch.library.custom_op(
++    "flare::sm89_mxfp8_linear_fp8_v2",
++    mutates_args=("aq", "as_", "wq", "ws", "out"),
++)
++def _sm89_mxfp8_linear_fp8_v2_op(
++    x2d: torch.Tensor,
++    w_fp8_u8: torch.Tensor,
++    s_u8: torch.Tensor,
++    linear_scales: int,
++    in_features: int,
++    padded_k: int,
++    aq: torch.Tensor,
++    as_: torch.Tensor,
++    wq: torch.Tensor,
++    ws: torch.Tensor,
++    out: torch.Tensor,
++    use_rowwise: bool,
++) -> None:
++    M = int(x2d.shape[0])
++    K = int(in_features)
++    N = int(w_fp8_u8.shape[0])
++    w_fp8 = w_fp8_u8.view(torch.float8_e4m3fn)
++
++    if use_rowwise:
++        _launch_quant_rowwise_bf16(x2d, aq, as_)
++        ng_pad = triton.next_power_of_2(K // 32)
++        nw = 8 if K >= 4096 else 4
++        _mxfp8_to_rowwise_1pass_kernel[(N,)](
++            w_fp8, s_u8, wq, ws, N, int(linear_scales),
++            K=K, W_K=int(padded_k), NG_PAD=ng_pad, num_warps=nw,
++        )
++        torch._scaled_mm(
++            aq, wq.T, scale_a=as_, scale_b=ws,
++            out_dtype=torch.bfloat16, use_fast_accum=True, out=out,
++        )
++    else:
++        _quant_k128_bf16_kernel[(triton.cdiv(M, 32), K // 128)](
++            x2d, aq, as_, M, K=K, BLOCK_M=32, num_warps=4
++        )
++        _mxfp8_to_k128_kernel[(triton.cdiv(N, 16), K // 128)](
++            w_fp8, s_u8, wq, ws, N, int(linear_scales),
++            K=K, W_K=int(padded_k), BLOCK_N=16, num_warps=4,
++        )
++        _launch_gemm_k128(aq, as_, wq, ws, out)
++
++
++@_sm89_mxfp8_linear_fp8_v2_op.register_fake
++def _fake_sm89_mxfp8_linear_fp8_v2_op(
++    x2d, w_fp8_u8, s_u8, linear_scales, in_features, padded_k, aq, as_, wq, ws, out, use_rowwise
++):
++    pass
++
++
++def sm89_mxfp8_linear_fp8(
++    source: torch.Tensor,
++    w_fp8_u8: torch.Tensor,
++    s_u8: torch.Tensor,
++    linear_scales: int,
++    in_features: int,
++    padded_k: int,
++    bias: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    orig_shape = source.shape
++    K = int(in_features)
++    N = int(w_fp8_u8.shape[0])
++    x2d = source.reshape(-1, K).contiguous()
++    M = int(x2d.shape[0])
++    dev = source.device
++    use_rowwise = _use_rowwise_cublas(K, N, is_mxfp8=True)
++
++    aq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
++    wq = torch.empty((N, K), dtype=torch.float8_e4m3fn, device=dev)
++    if use_rowwise:
++        as_ = torch.empty((M, 1), dtype=torch.float32, device=dev)
++        ws = torch.empty((1, N), dtype=torch.float32, device=dev)
++    else:
++        as_ = torch.empty((M, K // 128), dtype=torch.float32, device=dev)
++        ws = torch.empty((N, K // 128), dtype=torch.float32, device=dev)
++    direct = out is not None and bias is None and out.dtype == torch.bfloat16 and out.is_contiguous() and out.numel() == M * N
++    out2d = out.view(M, N) if direct else torch.empty((M, N), dtype=torch.bfloat16, device=dev)
++
++    torch.ops.flare.sm89_mxfp8_linear_fp8_v2(
++        x2d, w_fp8_u8, s_u8, int(linear_scales), K, int(padded_k),
++        aq, as_, wq, ws, out2d, use_rowwise,
++    )
++    if direct:
++        return out
++    if bias is not None:
++        out2d = out2d + bias
++    if out is not None:
++        out.copy_(out2d.view(out.shape))
++        return out
++    return out2d.view(*orig_shape[:-1], N)
++
++
++
++@torch.library.custom_op(
++    "flare::sm89_mxfp8_prequant_linear_fp8_v2",
++    mutates_args=("aq", "as_", "wq", "ws", "out"),
++)
++def _sm89_mxfp8_prequant_linear_fp8_v2_op(
++    a_fp8_u8: torch.Tensor,
++    a_scale_u8: torch.Tensor,
++    a_linear_scales: int,
++    w_fp8_u8: torch.Tensor,
++    w_scale_u8: torch.Tensor,
++    w_linear_scales: int,
++    in_features: int,
++    padded_k: int,
++    aq: torch.Tensor,
++    as_: torch.Tensor,
++    wq: torch.Tensor,
++    ws: torch.Tensor,
++    out: torch.Tensor,
++    use_rowwise: bool,
++) -> None:
++    a_fp8 = a_fp8_u8.view(torch.float8_e4m3fn)
++    w_fp8 = w_fp8_u8.view(torch.float8_e4m3fn)
++    M = int(a_fp8_u8.shape[0])
++    N = int(w_fp8_u8.shape[0])
++    K = int(in_features)
++    if use_rowwise:
++        ng_pad = triton.next_power_of_2(K // 32)
++        nw = 8 if K >= 4096 else 4
++        _mxfp8_to_rowwise_1pass_kernel[(M,)](
++            a_fp8, a_scale_u8, aq, as_, M, int(a_linear_scales),
++            K=K, W_K=int(padded_k), NG_PAD=ng_pad, num_warps=nw,
++        )
++        _mxfp8_to_rowwise_1pass_kernel[(N,)](
++            w_fp8, w_scale_u8, wq, ws, N, int(w_linear_scales),
++            K=K, W_K=int(padded_k), NG_PAD=ng_pad, num_warps=nw,
++        )
++        torch._scaled_mm(
++            aq, wq.T, scale_a=as_, scale_b=ws,
++            out_dtype=torch.bfloat16, use_fast_accum=True, out=out,
++        )
++    else:
++        _mxfp8_to_k128_kernel[(triton.cdiv(M, 16), K // 128)](
++            a_fp8, a_scale_u8, aq, as_, M, int(a_linear_scales),
++            K=K, W_K=int(padded_k), BLOCK_N=16, num_warps=4,
++        )
++        _mxfp8_to_k128_kernel[(triton.cdiv(N, 16), K // 128)](
++            w_fp8, w_scale_u8, wq, ws, N, int(w_linear_scales),
++            K=K, W_K=int(padded_k), BLOCK_N=16, num_warps=4,
++        )
++        _launch_gemm_k128(aq, as_, wq, ws, out)
++
++
++@_sm89_mxfp8_prequant_linear_fp8_v2_op.register_fake
++def _fake_sm89_mxfp8_prequant_linear_fp8_v2_op(
++    a_fp8_u8, a_scale_u8, a_linear_scales, w_fp8_u8, w_scale_u8, w_linear_scales,
++    in_features, padded_k, aq, as_, wq, ws, out, use_rowwise
++):
++    pass
++
++
++def sm89_mxfp8_prequant_linear_fp8(
++    a_fp8_u8: torch.Tensor,
++    a_scale_u8: torch.Tensor,
++    a_linear_scales: int,
++    w_fp8_u8: torch.Tensor,
++    w_scale_u8: torch.Tensor,
++    w_linear_scales: int,
++    in_features: int,
++    padded_k: int,
++    bias: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    K = int(in_features)
++    N = int(w_fp8_u8.shape[0])
++    M = int(a_fp8_u8.shape[0])
++    dev = a_fp8_u8.device
++    use_rowwise = _use_rowwise_cublas(K, N, is_mxfp8=True)
++    aq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
++    wq = torch.empty((N, K), dtype=torch.float8_e4m3fn, device=dev)
++    if use_rowwise:
++        as_ = torch.empty((M, 1), dtype=torch.float32, device=dev)
++        ws = torch.empty((1, N), dtype=torch.float32, device=dev)
++    else:
++        as_ = torch.empty((M, K // 128), dtype=torch.float32, device=dev)
++        ws = torch.empty((N, K // 128), dtype=torch.float32, device=dev)
++    direct = out is not None and bias is None and out.dtype == torch.bfloat16 and out.is_contiguous() and out.numel() == M * N
++    out2d = out.view(M, N) if direct else torch.empty((M, N), dtype=torch.bfloat16, device=dev)
++    torch.ops.flare.sm89_mxfp8_prequant_linear_fp8_v2(
++        a_fp8_u8, a_scale_u8, int(a_linear_scales),
++        w_fp8_u8, w_scale_u8, int(w_linear_scales),
++        K, int(padded_k), aq, as_, wq, ws, out2d, use_rowwise,
++    )
++    if direct:
++        return out
++    if bias is not None:
++        out2d = out2d + bias
++    if out is not None:
++        out.copy_(out2d.view(out.shape))
++        return out
++    return out2d
+diff --git a/hyperflare_recipes/components/varlen_attention.py b/hyperflare_recipes/components/varlen_attention.py
+index afbbe625131730d4f69b43dc7df299cefb17c71a..6e3e5caef1ebe4f30d821a857e820bb709f361da 100644
+--- a/hyperflare_recipes/components/varlen_attention.py
++++ b/hyperflare_recipes/components/varlen_attention.py
+@@ -9,6 +9,7 @@ import torch
+ from b12x.attention import varlen
+ from b12x.preparation import PreparedCall
+ 
++from hyperflare_recipes.components.sm89 import is_sm89
+ from hyperflare_recipes.fixtures import varlen_attention as fixtures
+ from ignition.preparation.scratch import planned_scratch, prime_owners
+ from ignition.preparation.tuning import declare, register_finalizer
+@@ -26,6 +27,13 @@ class PreparedVarlenAttention:
+             raise ValueError("maximum attention sequence must fit the prepared query capacity")
+         if type(self.softmax_scale) is not float or not 0 < self.softmax_scale < float("inf"):
+             raise ValueError("attention softmax_scale must be a positive finite float")
++        self.sm89 = is_sm89(q.device)
++        if self.sm89:
++            if window is not None or sink is not None:
++                raise ValueError("SM89 varlen attention does not support sliding windows or attention sinks")
++            self.plan = None
++            self.scratch = None
++            return
+         arithmetic = {} if math_mode == "flash" else {"math_mode": math_mode}
+         self.plan = varlen.plan(q, k, v, cu, max_seqlen_q=self.max_seqlen, max_seqlen_k=self.max_seqlen,
+                                causal=False, window_size=window, attention_sink_bias=sink, **arithmetic)
+@@ -64,6 +72,8 @@ class PreparedVarlenAttention:
+         register_finalizer(session, self.rebind, workspace=workspace)
+ 
+     def rebind(self):
++        if getattr(self, "sm89", False):
++            return
+         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
+ 
+     def functional(self, *, session):
+@@ -72,10 +82,28 @@ class PreparedVarlenAttention:
+         return self
+ 
+     def _finalize_functional(self):
+-        self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
++        if not getattr(self, "sm89", False):
++            self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
+         self.q = self.k = self.v = self.cu = self.out = self.workspace = self.scratch = None
+ 
+     def __call__(self, q=None, k=None, v=None, cu=None):
++        if getattr(self, "sm89", False):
++            from torch.nn.attention.varlen import varlen_attn_out
++
++            if self.out is None:
++                shape, stride, dtype = self.output_layout
++                output = torch.empty_strided(shape, stride, dtype=dtype, device=q.device).zero_()
++            else:
++                q, k, v, cu, output = self.q, self.k, self.v, self.cu, self.out
++                output.zero_()
++            # Inactive rows lie outside the cumulative lengths and need defined output.
++            if output.is_contiguous():
++                varlen_attn_out(output, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen, scale=self.softmax_scale)
++            else:
++                contiguous = torch.zeros_like(q)
++                varlen_attn_out(contiguous, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen, scale=self.softmax_scale)
++                output.copy_(contiguous)
++            return output
+         if self.out is None:
+             shape, stride, dtype = self.output_layout
+             output = torch.empty_strided(shape, stride, dtype=dtype, device=q.device).zero_()
+diff --git a/hyperflare_recipes/components/vocabulary.py b/hyperflare_recipes/components/vocabulary.py
+index 721ec25cff945e0cea8d2d17106435bf4edd36ba..d5460430e4c58e8927a402416fc94b8975b2f2e8 100644
+--- a/hyperflare_recipes/components/vocabulary.py
++++ b/hyperflare_recipes/components/vocabulary.py
+@@ -231,10 +231,70 @@ class PreparedVocabularyProjection:
+ 
+ 
+ _E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
++_E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++# Candidate multipliers applied to the amax / 6.0 E4M3 block scale. Evaluating
++# 1.0 first guarantees every 16-element block achieves weighted MSE <= RTN.
++_NVFP4_SCALE_MULTIPLIERS = (
++    1.0,
++    0.65, 0.6875, 0.725, 0.7625, 0.80, 0.8375, 0.875, 0.9125, 0.95, 0.9875,
++    1.025, 1.0625, 1.10, 1.1375, 1.175, 1.2125, 1.25, 1.2875, 1.325, 1.3625,
++    1.40, 1.4375, 1.475, 1.5125, 1.55,
++)
+ 
+ 
+-def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: int, max_abs: torch.Tensor, read_chunk):
+-    """Pack chunk-dequantized FP32 [chunk, columns] rows into an uncalibrated NVFP4LinearWeight."""
++@torch.no_grad()
++def norm_channel_importance(norm_weight: torch.Tensor) -> torch.Tensor:
++    """Build a data-free per-channel MSE importance vector from a pre-head RMSNorm weight.
++
++    Magnitudes are clamped at their median floor and normalized before squaring so
++    channels with near-zero norm weights retain baseline precision while outlier
++    channels receive proportional MSE priority during NVFP4 block-scale selection.
++    """
++    if not isinstance(norm_weight, torch.Tensor) or norm_weight.ndim != 1 or norm_weight.numel() == 0:
++        raise ValueError("norm_channel_importance requires a non-empty 1D RMSNorm weight tensor")
++    mag = norm_weight.float().abs()
++    if not bool(torch.isfinite(mag).all()):
++        raise ValueError("norm_channel_importance requires finite RMSNorm weights")
++    floor = mag.median().clamp_min(1e-6)
++    return (mag.clamp_min(floor) / floor).pow(2)
++
++
++def _validate_channel_importance(channel_importance: torch.Tensor | None, columns: int, device) -> torch.Tensor | None:
++    if channel_importance is None:
++        return None
++    if not isinstance(channel_importance, torch.Tensor) or channel_importance.ndim != 1:
++        raise ValueError("NVFP4 channel_importance must be a 1D tensor")
++    if channel_importance.shape[0] != columns:
++        raise ValueError(
++            f"NVFP4 channel_importance length {channel_importance.shape[0]} does not match columns {columns}"
++        )
++    weights = channel_importance.to(device=device, dtype=torch.float32)
++    if not bool((torch.isfinite(weights) & (weights > 0)).all()):
++        raise ValueError("NVFP4 channel_importance must contain finite strictly positive values")
++    return weights.reshape(1, columns // 16, 16)
++
++
++def _quantize_nvfp4_blocks(
++    rows: int,
++    columns: int,
++    *,
++    device,
++    rows_per_chunk: int,
++    max_abs: torch.Tensor,
++    read_chunk,
++    channel_importance: torch.Tensor | None = None,
++    _col_weights: torch.Tensor | None = None,
++):
++    """Pack chunk-dequantized FP32 [chunk, columns] rows into an NVFP4LinearWeight.
++
++    Selects each 16-element block scale by searching candidate multipliers around
++    amax / 6.0 and keeping the E4M3 scale with minimal (optionally channel-weighted) MSE.
++    """
++    col_weights = (
++        _col_weights
++        if _col_weights is not None
++        else _validate_channel_importance(channel_importance, columns, device)
++    )
+     from b12x.gemm.blockscaled import pack_weight
+     from b12x.quantization import swizzle_block_scale
+ 
+@@ -242,19 +302,40 @@ def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: i
+     values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=device)
+     scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=device)
+     bounds = torch.tensor(_E2M1_BOUNDS, device=device)
++    levels = torch.tensor(_E2M1_LEVELS, device=device)
+     for start in range(0, rows, rows_per_chunk):
+         end = min(start + rows_per_chunk, rows)
+         block = read_chunk(start, end).view(-1, columns // 16, 16)
+-        scale = (block.abs().amax(-1) / 6.0 * global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
+-        effective = scale.float() / global_scale
+-        quantized = block / torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
+-        codes = (
+-            torch.bucketize(quantized.abs(), bounds, out_int32=True).to(torch.uint8)
+-            | ((quantized < 0).to(torch.uint8) << 3)
+-        )
+-        codes = codes.view(-1, columns)
++        abs_block = block.abs()
++        base_scale = (abs_block.amax(-1) / 6.0) * global_scale
++        neg_bit = (block < 0).to(torch.uint8) << 3
++        best_err: torch.Tensor | None = None
++        best_scale: torch.Tensor | None = None
++        best_mag: torch.Tensor | None = None
++        for mult in _NVFP4_SCALE_MULTIPLIERS:
++            scale = (base_scale * mult).clamp(max=448.0).to(torch.float8_e4m3fn)
++            effective = scale.float() / global_scale
++            safe_eff = torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
++            mag_codes = torch.bucketize(abs_block / safe_eff, bounds, out_int32=True)
++            # Dequantized sign matches block sign, so (deq - block)^2 == (deq_abs - abs_block)^2.
++            diff_sq = (levels[mag_codes] * effective.unsqueeze(-1) - abs_block).pow(2)
++            if col_weights is not None:
++                diff_sq = diff_sq * col_weights
++            err = diff_sq.sum(dim=-1)
++            mag_u8 = mag_codes.to(torch.uint8)
++            if best_err is None:
++                best_err = err
++                best_scale = scale
++                best_mag = mag_u8
++            else:
++                better = err < best_err
++                best_err = torch.where(better, err, best_err)
++                best_scale = torch.where(better, scale, best_scale)
++                best_mag = torch.where(better.unsqueeze(-1), mag_u8, best_mag)
++        assert best_scale is not None and best_mag is not None
++        codes = (best_mag | neg_bit).view(-1, columns)
+         values[start:end] = codes[:, 0::2] | (codes[:, 1::2] << 4)
+-        scales[start:end] = scale.view(-1, columns // 16)
++        scales[start:end] = best_scale.view(-1, columns // 16)
+     gain = persistent_empty((1,), dtype=torch.float32, device=device)
+     gain.copy_((1.0 / global_scale).reshape(1).float())
+     return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
+@@ -262,30 +343,44 @@ def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: i
+ 
+ 
+ @torch.no_grad()
+-def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
++def nvfp4_draft_head(
++    weight: torch.Tensor,
++    *,
++    rows_per_chunk: int = 1024,
++    channel_importance: torch.Tensor | None = None,
++):
+     """Quantize a BF16 [vocab, hidden] head or vocabulary shard to NVFP4 for draft proposals.
+ 
+-    E4M3 scales cover 16 values and one amax-derived FP32 gain covers the shard. A
+-    proposal distribution only has to be the q that generated it, so verification
+-    keeps the BF16 head and stays exact.
++    E4M3 scales cover 16 values (selected per block to minimize weighted MSE) and one
++    amax-derived FP32 gain covers the shard. A proposal distribution only has to be
++    the q that generated it, so verification keeps the BF16 head and stays exact.
+     """
+     if rows_per_chunk < 1:
+         raise ValueError("NVFP4 draft head conversion requires a positive chunk size")
++    if weight.ndim != 2:
++        raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
+     rows, columns = weight.shape
+     # Swizzled scales pad rows to 128; a TP4 vocabulary shard holds 38,720.
+     if weight.dtype != torch.bfloat16 or columns % 128 or rows % 64 or not weight.is_contiguous():
+         raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
++    col_weights = _validate_channel_importance(channel_importance, columns, weight.device)
+     max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
+     for start in range(0, rows, rows_per_chunk):
+         max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
+     return _quantize_nvfp4_blocks(
+         rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+         read_chunk=lambda start, end: weight[start:end].float(),
++        _col_weights=col_weights,
+     )
+ 
+ 
+ @torch.no_grad()
+-def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
++def nvfp4_draft_projection(
++    weight,
++    *,
++    rows_per_chunk: int = 1024,
++    channel_importance: torch.Tensor | None = None,
++):
+     """Quantize a BF16, MXFP8, or block-FP8 draft projection weight to NVFP4 without full BF16 materialization."""
+     from b12x.gemm.blockscaled import MXFP8LinearWeight
+     from .block_fp8 import BlockFP8Weight
+@@ -299,12 +394,14 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
+                 "NVFP4 draft projection requires a contiguous BF16 matrix with 64-aligned rows and 128-aligned columns"
+             )
+         rows, columns = weight.shape
++        col_weights = _validate_channel_importance(channel_importance, columns, weight.device)
+         max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
+         for start in range(0, rows, rows_per_chunk):
+             max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
+         return _quantize_nvfp4_blocks(
+             rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+             read_chunk=lambda start, end: weight[start:end].float(),
++            _col_weights=col_weights,
+         )
+     if isinstance(weight, MXFP8LinearWeight):
+         vals_fp8 = weight.weight.values
+@@ -320,6 +417,7 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
+             )
+         if weight.weight.scale_rows is None:
+             raise ValueError("NVFP4 draft projection requires MXFP8 weights with retained scale_rows")
++        col_weights = _validate_channel_importance(channel_importance, columns, device)
+         scales_e8m0 = weight.weight.scale_rows.view(torch.uint8).reshape(rows, columns // 32)
+         max_abs = torch.zeros((), dtype=torch.float32, device=device)
+         for start in range(0, rows, rows_per_chunk):
+@@ -333,6 +431,7 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
+                 vals_fp8[start:end].float().view(-1, columns // 32, 32)
+                 * torch.exp2(scales_e8m0[start:end].to(torch.float32) - 127.0).unsqueeze(-1)
+             ),
++            _col_weights=col_weights,
+         )
+     if isinstance(weight, BlockFP8Weight):
+         vals_fp8 = weight.values
+@@ -349,6 +448,7 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
+             raise ValueError(
+                 "NVFP4 draft projection requires contiguous block-FP8 storage with 128-aligned dimensions and FP32 scales"
+             )
++        col_weights = _validate_channel_importance(channel_importance, columns, device)
+         max_abs = torch.zeros((), dtype=torch.float32, device=device)
+         for start in range(0, rows, rows_per_chunk):
+             end = min(start + rows_per_chunk, rows)
+@@ -362,6 +462,7 @@ def nvfp4_draft_projection(weight, *, rows_per_chunk: int = 1024):
+                 vals_fp8[start:end].float().view(-1, columns // 128, 128)
+                 * scales_fp32[torch.arange(start, end, device=device) // 128].unsqueeze(-1)
+             ),
++            _col_weights=col_weights,
+         )
+     raise ValueError(
+         f"NVFP4 draft projection requires BF16, MXFP8LinearWeight, or BlockFP8Weight; got {type(weight).__name__}"
+diff --git a/hyperflare_recipes/components/weights.py b/hyperflare_recipes/components/weights.py
+index 7378a1b510fd1f5688350e8b3a2dda9a30ad9bae..c7695f14ae40760b87b1006ec882c81ea4951ba1 100644
+--- a/hyperflare_recipes/components/weights.py
++++ b/hyperflare_recipes/components/weights.py
+@@ -211,6 +211,16 @@ def _plan_uses_w4a8_qmma(plan) -> bool:
+         return False
+ 
+ 
++def _weights_on_sm89(weights) -> bool:
++    from .sm89 import is_sm89
++
++    for attr in ("w13", "w2", "w1_fp4", "w2_fp4"):
++        tensor = getattr(weights, attr, None)
++        if tensor is not None and hasattr(tensor, "device"):
++            return is_sm89(tensor.device)
++    return False
++
++
+ def prepare_experts_weights(*, plan, weights, w4a8_weight_pack: str | None = None, **kwargs):
+     """Prepare b12x MoE weights and route any retained CUDA launch workspaces into retained storage."""
+     from b12x.moe import fused_moe as moe
+@@ -218,7 +228,11 @@ def prepare_experts_weights(*, plan, weights, w4a8_weight_pack: str | None = Non
+     if w4a8_weight_pack is None:
+         resolved_pack = (
+             W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+-            if (_plan_uses_w4a8_qmma(plan) and supports_w4a8_canonical_presplit())
++            if (
++                _plan_uses_w4a8_qmma(plan)
++                and supports_w4a8_canonical_presplit()
++                and not _weights_on_sm89(weights)
++            )
+             else W4A8_WEIGHT_PACK_STANDARD
+         )
+     else:
+@@ -2032,12 +2046,14 @@ class DirectWeightLoader:
+         from b12x.moe import fused_moe as moe
+         from b12x.quantization import swizzle_block_scale
+         from .sm103 import is_sm103
++        from .sm89 import is_sm89
+         from ignition.preparation.tensor_metadata import record_numeric_tensor
+ 
+         self._require_open()
+         resolved_weight_pack = None if weight_pack is None else normalize_w4a8_weight_pack(weight_pack)
+         prefixes = tuple(prefixes)
+         sm103 = is_sm103(self.device)
++        sm89 = is_sm89(self.device)
+         if sm103 and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+             raise ValueError("SM103 FP4 experts do not support W4A8 canonical_presplit weight packing")
+         if type(a16_max_tokens) is not int or a16_max_tokens < 0:
+@@ -2097,9 +2113,9 @@ class DirectWeightLoader:
+         if format == "mxfp4" and not sm103:
+             packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
+             reuse13 = _mxfp4_source_reuse(w1_rows, hidden_size, activation_mode=activation_mode,
+-                                         packing=packing, n64_repack=local % 128 == 64)
++                                         packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
+             reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
+-                                        packing=packing, n64_repack=local % 128 == 64)
++                                        packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
+         alloc13 = (persistent_zeros if padded_local != local else persistent_empty) if reuse13[0] else (
+             torch.zeros if padded_local != local else torch.empty)
+         alloc2 = (persistent_zeros if padded_local != local else persistent_empty) if reuse2[0] else (
+@@ -2371,9 +2387,11 @@ class DirectWeightLoader:
+         import torch
+         from b12x.moe import fused_moe as moe
+         from .sm103 import is_sm103
++        from .sm89 import is_sm89
+ 
+         self._require_open()
+         resolved_weight_pack = None if weight_pack is None else normalize_w4a8_weight_pack(weight_pack)
++        sm89 = is_sm89(self.device)
+         if is_sm103(self.device) and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+             raise ValueError("SM103 MXFP4-CSF experts do not support W4A8 canonical_presplit weight packing")
+         pack_kwargs = {} if resolved_weight_pack is None else {"w4a8_weight_pack": resolved_weight_pack}
+@@ -2399,9 +2417,9 @@ class DirectWeightLoader:
+             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
+         packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
+         reuse13 = _mxfp4_source_reuse(2 * local, hidden_size, activation_mode=activation_mode,
+-                                      packing=packing, n64_repack=local % 128 == 64)
++                                      packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
+         reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
+-                                     packing=packing, n64_repack=local % 128 == 64)
++                                     packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
+         w13 = (persistent_empty if reuse13[0] else torch.empty)(
+             (count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
+         w2 = (persistent_empty if reuse2[0] else torch.empty)(
+@@ -2624,10 +2642,10 @@ class DirectWeightLoader:
+         return result
+ 
+ 
+-def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack):
++def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack, sm89=False):
+     if activation_mode == "a16":
+         return True, packing == "mma_packed"
+-    if n64_repack:
++    if n64_repack or sm89:
+         return True, True
+     from b12x.moe.fused_moe import (
+         w4a8_rp_shape as _w4a8_rp_shape,
+diff --git a/hyperflare_recipes/recipes/mistral5/vision.py b/hyperflare_recipes/recipes/mistral5/vision.py
+index c66253f84cabd9455f07bddb9c24cd1ca12c5bf7..8259ef2ae9bc4ac3794124828ba8bacedd7030be 100644
+--- a/hyperflare_recipes/recipes/mistral5/vision.py
++++ b/hyperflare_recipes/recipes/mistral5/vision.py
+@@ -28,6 +28,7 @@ from ignition.preparation.persistent import (
+     persistent_empty,
+ )
+ from ignition.preparation.rebuild_manifest import weight_container
++from ignition.preparation.tensor_metadata import record_numeric_tensor
+ 
+ VISION_WEIGHT_PREFIXES: tuple[str, ...] = (
+     "vision_encoder.",
+@@ -309,7 +310,9 @@ def build_pixtral_rotary_cache(
+     cos_sin = torch.cat((freqs_real[..., 0], freqs_real[..., 1]), dim=-1).reshape(
+         max_side * max_side, spec.head_dim
+     )
+-    return persistent_copy(cos_sin.contiguous())
++    out = persistent_copy(cos_sin.contiguous())
++    record_numeric_tensor(out)
++    return out
+ 
+ 
+ @dataclass(frozen=True)
+@@ -480,6 +483,7 @@ class PixtralVisionWeights:
+         def copy_persistent(tensor: torch.Tensor) -> torch.Tensor:
+             dest = persistent_empty(tuple(tensor.shape), tensor.dtype, target_device)
+             dest.copy_(tensor)
++            record_numeric_tensor(dest)
+             return dest
+ 
+         def cat_persistent(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
+@@ -490,6 +494,7 @@ class PixtralVisionWeights:
+             for t in tensors:
+                 dest.narrow(0, offset, t.shape[0]).copy_(t)
+                 offset += t.shape[0]
++            record_numeric_tensor(dest)
+             return dest
+ 
+         h = cfg.hidden_size
+diff --git a/hyperflare_recipes/recipes/mistral5/weights.py b/hyperflare_recipes/recipes/mistral5/weights.py
+index d1571e1c41345acdd1e97c8b6f0846658a49eeba..2ed37fdbb3c9967dc6f898f9e100acf7a00b6a80 100644
+--- a/hyperflare_recipes/recipes/mistral5/weights.py
++++ b/hyperflare_recipes/recipes/mistral5/weights.py
+@@ -6,7 +6,7 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Mapping, Sequence
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from pathlib import Path
+ from types import MappingProxyType
+ from typing import TYPE_CHECKING, Any, Literal
+@@ -367,14 +367,24 @@ class MTPWeights:
+     draft_head: object | None = None
+ 
+ 
+-def _quantize_draft_head(lm_head: torch.Tensor, fmt: str | None) -> object | None:
++def _quantize_draft_head(
++    lm_head: torch.Tensor,
++    fmt: str | None,
++    *,
++    norm_weight: torch.Tensor | None = None,
++) -> object | None:
+     """Quantize a rank-local BF16 vocabulary head shard for MTP draft proposals."""
+     if fmt is None:
+         return None
+-    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
++    from hyperflare_recipes.components.vocabulary import (
++        mxfp8_draft_head,
++        norm_channel_importance,
++        nvfp4_draft_head,
++    )
+ 
+     if fmt == "nvfp4":
+-        return nvfp4_draft_head(lm_head)
++        importance = None if norm_weight is None else norm_channel_importance(norm_weight)
++        return nvfp4_draft_head(lm_head, channel_importance=importance)
+     if fmt == "mxfp8":
+         return mxfp8_draft_head(lm_head)
+     raise ValueError(f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {fmt!r}")
+@@ -439,11 +449,19 @@ class Mistral5Weights:
+                 loader.load_mtp(
+                     0,
+                     prepare_b12x=prepare_b12x_moe,
+-                    draft_head=_quantize_draft_head(lm_head, draft_head_quantization),
+                 )
+                 if load_mtp
+                 else None
+             )
++            if mtp is not None and draft_head_quantization is not None:
++                mtp = replace(
++                    mtp,
++                    draft_head=_quantize_draft_head(
++                        lm_head,
++                        draft_head_quantization,
++                        norm_weight=mtp.norm,
++                    ),
++                )
+         return cls(
+             config=manifest.config,
+             shard=shard,
+@@ -1073,7 +1091,6 @@ class Mistral5WeightLoader(DirectWeightLoader):
+         *,
+         expert_ids: Sequence[int] | None = None,
+         prepare_b12x: bool = True,
+-        draft_head: object | None = None,
+         temporary: bool = False,
+     ) -> MTPWeights:
+         """Load the 1-layer Mistral 5 MTP drafter weights."""
+@@ -1121,5 +1138,5 @@ class Mistral5WeightLoader(DirectWeightLoader):
+             attention=attention,
+             ffn_norm=ffn_norm,
+             ffn=ffn,
+-            draft_head=draft_head,
++            draft_head=None,
+         )
+diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+index 83bf9bd6999e81297c3a29423172e5f5cd645c65..06777abbf45b99c8d567295b643601e00647fdcb 100644
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -466,6 +466,16 @@ def _validate_rotary_context(text_config, context: int, device: torch.device,
+ 
+ def _qwen4_template_asset(source: bytes) -> dict[str, str]:
+     """Convert Qwen4's chat template for Helios MiniJinja by dropping generation tags and marking turn boundaries."""
++    # Agent-Venus template. Only strip HF assistant-span markers and annotate cache boundaries.
++    if hashlib.sha256(source).hexdigest() == FRONTEND_SHA256["chat_template.jinja"]:
++        for tag in (b"{%- generation %}", b"{%- endgeneration %}"):
++            source = source.replace(tag, b"")
++        for anchor in (b"{%- set ns = namespace(multi_step_tool=", b"{%- endfor %}\n{%- if add_generation_prompt %}"):
++            source = source.replace(anchor, b"{%- mark -%}" + anchor)
++        digest = hashlib.sha256(source).hexdigest()
++        if digest != "260cd3cce64b5d9a6f68d9233e48ee93564feb418876d63724d63a61ffc9b1a3":
++            raise ValueError("Agent-Venus template annotation mismatch")
++        return {"text": source.decode("utf-8"), "sha256": digest}
+     opening, closing = b"{%- generation -%}", b"{%- endgeneration -%}"
+     if opening in source or closing in source:
+         if source.count(opening) != 1 or source.count(closing) != 1:
+diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint.py b/hyperflare_recipes/recipes/qwen38/checkpoint.py
+index 65ca48cca42596254880e900053f0d871cd798ed..c650d6a74979994583a6f0f6b3338d6e4f9bfa75 100644
+--- a/hyperflare_recipes/recipes/qwen38/checkpoint.py
++++ b/hyperflare_recipes/recipes/qwen38/checkpoint.py
+@@ -655,7 +655,7 @@ def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
+ 
+     config = read_json("config.json")
+     geometry, quantized = _validate_config_and_quantization(config)
+-    strict_frontend = geometry.strict_frontend_hashes and not is_compressed_tensors_quantization(config)
++    strict_frontend = geometry is QWEN38_GEOMETRY and not is_compressed_tensors_quantization(config)
+     metadata.update(_inspect_frontend_assets(snapshot, geometry, strict_frontend_hashes=strict_frontend))
+     index = read_json("model.safetensors.index.json")
+     generation = read_json("generation_config.json")
+diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+index 4ad9bc6d8543019aba8670856aa759cbfcec9caa..28743fba2f10532da75afadcc0d61370191ac66a 100644
+--- a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
++++ b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+@@ -6,8 +6,8 @@
+ from collections.abc import Mapping
+ import importlib.metadata
+ 
+-MODEL_ID = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
+-REVISION = "b9ce18a6887e18c089fdea8509a33e63429a3300"
++MODEL_ID = "inclusionAI/Agent-Venus-125BA6B"
++REVISION = "9a2d2b8b7ced6bb795341d32ec644393eb913ff1"
+ ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
+ TRANSFORMERS_VERSION = "5.23.0"
+ CONFIG_SHA256 = "b50dbc52a0c83b0cd2a44a372c1fb6b5e0e6827d22f2611c97d4d030f92f6b28"
+@@ -16,8 +16,8 @@ HEADERS_SHA256 = "b4884a790482d83fc86cf97eb01054780817d39e866c29013ca63cae881441
+ GENERATION_SHA256 = "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e"
+ FRONTEND_SHA256 = {
+     "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+-    "tokenizer_config.json": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27",
+-    "chat_template.jinja": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
++    "tokenizer_config.json": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e",
++    "chat_template.jinja": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+     "preprocessor_config.json": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+ }
+ TEXT_PREFIX = "model.language_model"
+diff --git a/hyperflare_recipes/recipes/qwen38/geometry.py b/hyperflare_recipes/recipes/qwen38/geometry.py
+index 1d25795b714db919ace0bb2acc6acb3f70db97f9..30397d209873277fca7107cad4d9b1d14babd028 100644
+--- a/hyperflare_recipes/recipes/qwen38/geometry.py
++++ b/hyperflare_recipes/recipes/qwen38/geometry.py
+@@ -226,8 +226,8 @@ QWEN38_GEOMETRY = QwenGeometry(
+     ple_base_table_size=20000000,
+     ple_table_alignment=128,
+     vision_out_hidden_size=2560,
+-    norm_weight_dtypes=("F32",),
+-    strict_frontend_hashes=True,
++    norm_weight_dtypes=("F32", "BF16"),
++    strict_frontend_hashes=False,
+ )
+ 
+ QWEN4_35B_GEOMETRY = QwenGeometry(
+diff --git a/hyperflare_recipes/recipes/qwen38/mtp_weights.py b/hyperflare_recipes/recipes/qwen38/mtp_weights.py
+index 28dd57e304cb96233776a2ee6672367713e3064a..fb21e920c2d16bd152414a6b7ef3221e7d96ab0d 100644
+--- a/hyperflare_recipes/recipes/qwen38/mtp_weights.py
++++ b/hyperflare_recipes/recipes/qwen38/mtp_weights.py
+@@ -248,7 +248,9 @@ class MTPWeights:
+                      for name in ("o_proj", "indexer.index_qk_proj")}}
+         # BF16 checkpoints build an NVFP4 proposal copy while keeping BF16 verification;
+         # native MXFP8 heads are shared directly without double quantization.
+-        draft_head = nvfp4_draft_head(lm_head_weight) if isinstance(lm_head_weight, torch.Tensor) else None
++        # Share the target BF16 vocabulary on Ada instead of constructing a Blackwell NVFP4 proposal head.
++        draft_head = (nvfp4_draft_head(lm_head_weight) if isinstance(lm_head_weight, torch.Tensor)
++                      and torch.cuda.get_device_capability(device) != (8, 9) else None)
+         torch.cuda.synchronize(device)
+         return cls(module, attention, moe, embedding_weight, lm_head_weight,
+                    stored, allocated_tensor_bytes(device) - before, shard, draft_head)
+diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+index afe9e7e41b18a631910b1bf1e66ca31c32b77781..86a539377610b970860b1989a497b20db34289ce 100644
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -592,7 +592,7 @@ def usage(prepared):
+ 
+ RECIPE = Recipe(
+     name="qwen38",
+-    served_model_name="Qwen3.8-Flash-Next",
++    served_model_name="Agent-Venus-125BA6B",
+     prepare=prepare,
+     usage=usage,
+     inspect_replacement=inspect_replacement,
+diff --git a/tests/mistral5/test_vision.py b/tests/mistral5/test_vision.py
+index d08555548d610fdf831f3740cf4717c72ba9e1ab..cb91e8cdc69fb9ba52255dd00c6499f243bff9b7 100644
+--- a/tests/mistral5/test_vision.py
++++ b/tests/mistral5/test_vision.py
+@@ -779,3 +779,67 @@ def test_real_checkpoint_vision_generation_aot_publication_and_injection(real_vi
+         finally:
+             worker.close()
+             graph.reset()
++
++
++
++def test_vision_persistent_allocations_record_numeric_metadata_cpu(monkeypatch) -> None:
++    """Verify Pixtral vision rotary cache and persistent weights call record_numeric_tensor."""
++    from hyperflare_recipes.recipes.mistral5 import vision as vision_mod
++
++    recorded: list[int] = []
++    monkeypatch.setattr(vision_mod, "record_numeric_tensor", lambda t: recorded.append(id(t)))
++
++    spec = vision_mod.PixtralVisionSpec(
++        hidden_size=16,
++        intermediate_size=32,
++        num_hidden_layers=1,
++        num_attention_heads=2,
++        patch_size=2,
++        spatial_merge_size=2,
++        text_hidden_size=16,
++        image_size=8,
++        max_image_size=8,
++    )
++    cos_sin = vision_mod.build_pixtral_rotary_cache(spec, torch.device("cpu"))
++    assert id(cos_sin) in recorded
++
++    recorded.clear()
++    h = spec.hidden_size
++    inter = spec.intermediate_size
++    m2 = spec.patches_per_feature
++    p0 = "vision_encoder.transformer.layers.0"
++    tensors = {
++        "vision_encoder.patch_conv.weight": torch.zeros((h, 3, spec.patch_size, spec.patch_size), dtype=torch.bfloat16),
++        "vision_encoder.ln_pre.weight": torch.ones((h,), dtype=torch.bfloat16),
++        "pre_mm_projector_norm.weight": torch.ones((h,), dtype=torch.bfloat16),
++        "patch_merger.merging_layer.weight": torch.zeros((h, h * m2), dtype=torch.bfloat16),
++        "vision_language_adapter.w_in.weight": torch.zeros((spec.text_hidden_size, h), dtype=torch.bfloat16),
++        "vision_language_adapter.w_out.weight": torch.zeros((spec.text_hidden_size, spec.text_hidden_size), dtype=torch.bfloat16),
++        f"{p0}.attention_norm.weight": torch.ones((h,), dtype=torch.bfloat16),
++        f"{p0}.attention.wq.weight": torch.zeros((h, h), dtype=torch.bfloat16),
++        f"{p0}.attention.wk.weight": torch.zeros((h, h), dtype=torch.bfloat16),
++        f"{p0}.attention.wv.weight": torch.zeros((h, h), dtype=torch.bfloat16),
++        f"{p0}.attention.wo.weight": torch.zeros((h, h), dtype=torch.bfloat16),
++        f"{p0}.ffn_norm.weight": torch.ones((h,), dtype=torch.bfloat16),
++        f"{p0}.feed_forward.w1.weight": torch.zeros((inter, h), dtype=torch.bfloat16),
++        f"{p0}.feed_forward.w2.weight": torch.zeros((h, inter), dtype=torch.bfloat16),
++        f"{p0}.feed_forward.w3.weight": torch.zeros((inter, h), dtype=torch.bfloat16),
++    }
++    weights = vision_mod.PixtralVisionWeights.from_reader(tensors.__getitem__, torch.device("cpu"), spec=spec)
++    layer = weights.layers[0]
++    expected_tensors = (
++        weights.patch_conv,
++        weights.ln_pre,
++        weights.pre_mm_projector_norm,
++        weights.patch_merger,
++        weights.adapter_w_in,
++        weights.adapter_w_out,
++        layer.attention_norm,
++        layer.qkv,
++        layer.wo,
++        layer.ffn_norm,
++        layer.mlp.gate_up,
++        layer.mlp.down,
++    )
++    assert len(recorded) == len(expected_tensors)
++    assert set(recorded) == {id(t) for t in expected_tensors}

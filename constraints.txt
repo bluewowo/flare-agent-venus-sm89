@@ -1,0 +1,10 @@
+# CUDA 13 SM89 reference environment, in addition to Ignition's prepare pins.
+torch==2.14.1+cu132
+torchvision==0.29.1+cu132
+triton==3.8.0
+nvidia-cublas==13.4.1.3
+nvidia-cuda-runtime==13.2.86
+nvidia-nccl-cu13==2.30.7
+apache-tvm-ffi==0.1.16
+protobuf==7.36.2
+cryptography==50.0.2

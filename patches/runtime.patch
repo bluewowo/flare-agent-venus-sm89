@@ -1,0 +1,765 @@
+diff --git a/helios/src/cuda.rs b/helios/src/cuda.rs
+index 91f3157fb22d97a7877e74963150c9962967c6c3..3ea1b7edab502444526b6df6c36d9282c706cdd4 100644
+--- a/helios/src/cuda.rs
++++ b/helios/src/cuda.rs
+@@ -929,6 +929,12 @@ impl Stream {
+         self.allocate_host(nbytes, 3)
+     }
+ 
++    /// A stream wait must use a word allocated by the waiting CUDA context.
++    pub(crate) fn mapped_host_buffer_on(&self, context: usize, nbytes: usize) -> Result<PinnedHost> {
++        // SAFETY: NativeModel releases Engram buffers before destroying rank contexts.
++        unsafe { self.driver.with_context(context, || self.mapped_host_buffer(nbytes)) }
++    }
++
+     fn allocate_host(&self, nbytes: usize, flags: u32) -> Result<PinnedHost> {
+         let mut ctx: Handle = std::ptr::null_mut();
+         self.driver
+@@ -1448,6 +1454,10 @@ pub(crate) struct PinnedHost {
+ }
+ 
+ impl PinnedHost {
++    pub(crate) fn owner_context(&self) -> usize {
++        self.context
++    }
++
+     pub(crate) fn address(&self) -> usize {
+         self.handle
+     }
+diff --git a/helios/src/engram.rs b/helios/src/engram.rs
+index b38af5f2b06a6c5ed0477cd6ebe84fd57778d081..09eb1717ffcca93977397c8eb00165f98f69189c 100644
+--- a/helios/src/engram.rs
++++ b/helios/src/engram.rs
+@@ -243,10 +243,14 @@ impl Table {
+     }
+ }
+ 
+-pub(crate) fn staging_bytes(index: &Index, max_tokens: usize) -> Result<u64> {
++pub(crate) const READY_BYTES_PER_RANK: u64 = (STAGING_FRAMES * size_of::<u32>()) as u64;
++
++pub(crate) fn staging_bytes(index: &Index, max_tokens: usize, ranks: usize) -> Result<u64> {
++    let flags = READY_BYTES_PER_RANK.checked_mul(ranks as u64)
++        .ok_or("embedding readiness exceeds the memory budget")?;
+     index.tables.iter().try_fold(0u64, |total, table| {
+         let payload = table.staging_payload_bytes(max_tokens)? as u64;
+-        payload.checked_add(4).and_then(|bytes| bytes.checked_mul(STAGING_FRAMES as u64))
++        payload.checked_mul(STAGING_FRAMES as u64).and_then(|bytes| bytes.checked_add(flags))
+             .and_then(|bytes| total.checked_add(bytes))
+             .ok_or_else(|| "embedding staging exceeds the memory budget".into())
+     })
+@@ -268,14 +272,16 @@ pub(crate) fn prefetch_queue_bytes(index: &Index) -> Result<u64> {
+ 
+ struct Staging {
+     data: PinnedHost,
+-    ready: PinnedHost,
++    // Share the payload, but keep stream waits local to each delivery rank.
++    // See https://github.com/daifeiya/hy4-flare-shutdown-segv
++    ready: Vec<PinnedHost>,
+     error: Mutex<Option<Error>>,
+ }
+ 
+ struct WorkerFrame<'a> {
+     data: usize,
+     data_bytes: usize,
+-    ready: &'a AtomicU32,
++    ready: Vec<&'a AtomicU32>,
+     error: &'a Mutex<Option<Error>>,
+ }
+ 
+@@ -284,7 +290,10 @@ impl Staging {
+         WorkerFrame {
+             data: self.data.address(),
+             data_bytes,
+-            ready: unsafe { &*(self.ready.address() as *const AtomicU32) },
++            ready: self.ready.iter().map(|word| {
++                // SAFETY: each zeroed, aligned u32 allocation outlives the reader.
++                unsafe { &*(word.address() as *const AtomicU32) }
++            }).collect(),
+             error: &self.error,
+         }
+     }
+@@ -292,7 +301,9 @@ impl Staging {
+ 
+ impl WorkerFrame<'_> {
+     fn signal(&self, generation: u32) {
+-        self.ready.store(generation, Ordering::Release);
++        for word in &self.ready {
++            word.store(generation, Ordering::Release);
++        }
+     }
+ }
+ #[derive(Clone, Copy)]
+@@ -647,7 +658,7 @@ impl Shared {
+     pub fn new(
+         index: Index,
+         files: &[Arc<std::fs::File>],
+-        ranks: usize,
++        rank_contexts: &[usize],
+         max_tokens: usize,
+         context: usize,
+         device: i32,
+@@ -696,7 +707,7 @@ impl Shared {
+         Self::with_readers(
+             index,
+             readers,
+-            ranks,
++            rank_contexts,
+             max_tokens,
+             context,
+             device,
+@@ -708,13 +719,14 @@ impl Shared {
+     fn with_readers(
+         index: Arc<Index>,
+         readers: Vec<reader::Reader>,
+-        ranks: usize,
++        rank_contexts: &[usize],
+         max_tokens: usize,
+         context: usize,
+         device: i32,
+         stats: Arc<Stats>,
+         prefetch: bool,
+     ) -> Result<Arc<Self>> {
++        let ranks = rank_contexts.len();
+         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
+             return Err("invalid embedding delivery geometry".into());
+         }
+@@ -726,7 +738,9 @@ impl Shared {
+             for _ in 0..STAGING_FRAMES {
+                 staging.push(Staging {
+                     data: stream.mapped_host_buffer(staging_bytes)?,
+-                    ready: stream.mapped_host_buffer(4)?,
++                    ready: rank_contexts.iter()
++                        .map(|&ctx| stream.mapped_host_buffer_on(ctx, size_of::<u32>()))
++                        .collect::<Result<Vec<_>>>()?,
+                     error: Mutex::new(None),
+                 });
+             }
+@@ -898,7 +912,12 @@ impl Transfers {
+             let mut flags = [0; STAGING_FRAMES];
+             let mut mapped_data = [0; STAGING_FRAMES];
+             for (frame, staging) in binding.shared.layers[i].staging.iter().enumerate() {
+-                flags[frame] = stream.mapped_address(&staging.ready)?;
++                let ready = staging.ready.get(binding.rank)
++                    .ok_or("missing Engram readiness word for delivery rank")?;
++                if ready.owner_context() != manifest.context {
++                    return Err("Engram readiness word belongs to a different CUDA context".into());
++                }
++                flags[frame] = stream.mapped_address(ready)?;
+                 if map_data {
+                     mapped_data[frame] = stream.mapped_address(&staging.data)?;
+                 }
+@@ -1120,8 +1139,9 @@ mod tests {
+             prefetch: None,
+         };
+         let index = Index { tables: vec![table.clone(), table] };
+-        assert_eq!(staging_bytes(&index, 128).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
+-        assert!(staging_bytes(&index, usize::MAX).is_err());
++        assert_eq!(staging_bytes(&index, 128, 1).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
++        assert_eq!(staging_bytes(&index, 128, 4).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 16));
++        assert!(staging_bytes(&index, usize::MAX, 1).is_err());
+     }
+ 
+     #[test]
+@@ -1549,7 +1569,7 @@ mod tests {
+         let teardown_frame = WorkerFrame {
+             data: staged.as_mut_ptr() as usize,
+             data_bytes: staged.len(),
+-            ready: &teardown_ready,
++            ready: vec![&teardown_ready],
+             error: &teardown_error,
+         };
+         let teardown_stop = AtomicBool::new(true);
+@@ -1593,6 +1613,7 @@ mod tests {
+         let frame1_ptr = frame1_bytes.as_mut_ptr() as usize;
+         let frame1_len = frame1_bytes.len();
+         let ready = [AtomicU32::new(0), AtomicU32::new(0)];
++        let peer = [AtomicU32::new(0), AtomicU32::new(0)];
+         let errors: [Mutex<Option<Error>>; STAGING_FRAMES] =
+             std::array::from_fn(|_| Mutex::new(None));
+         let stop = AtomicBool::new(false);
+@@ -1644,13 +1665,13 @@ mod tests {
+                 WorkerFrame {
+                     data: frame0_ptr,
+                     data_bytes: frame0_len,
+-                    ready: &ready[0],
++                    ready: vec![&ready[0], &peer[0]],
+                     error: &errors[0],
+                 },
+                 WorkerFrame {
+                     data: frame1_ptr,
+                     data_bytes: frame1_len,
+-                    ready: &ready[1],
++                    ready: vec![&ready[1], &peer[1]],
+                     error: &errors[1],
+                 },
+             ];
+@@ -1663,6 +1684,8 @@ mod tests {
+         assert!(stop.load(Ordering::Acquire));
+         assert_eq!(ready[0].load(Ordering::Acquire), 1);
+         assert_eq!(ready[1].load(Ordering::Acquire), 2);
++        assert_eq!(peer[0].load(Ordering::Acquire), 1);
++        assert_eq!(peer[1].load(Ordering::Acquire), 2);
+         assert_eq!(&frame0_bytes[..80], &bytes[3 * 80..4 * 80]);
+         assert_eq!(&frame0_bytes[80..160], &bytes[17 * 80..18 * 80]);
+         assert_eq!(frame1_bytes, vec![0u8; 2 * 90]);
+@@ -1926,13 +1949,13 @@ mod tests {
+                         WorkerFrame {
+                             data: p0,
+                             data_bytes: l0,
+-                            ready: &ready_ref[0],
++                            ready: vec![&ready_ref[0]],
+                             error: &err_ref[0],
+                         },
+                         WorkerFrame {
+                             data: p1,
+                             data_bytes: l1,
+-                            ready: &ready_ref[1],
++                            ready: vec![&ready_ref[1]],
+                             error: &err_ref[1],
+                         },
+                     ];
+diff --git a/helios/src/engram/prepared.rs b/helios/src/engram/prepared.rs
+index 6cb4743623b71ee46ff9cc01dfc9bd96e0dfca62..d21c606c4ef6333002b73eccd668a8a5c0b9b26f 100644
+--- a/helios/src/engram/prepared.rs
++++ b/helios/src/engram/prepared.rs
+@@ -315,7 +315,7 @@ impl PreparedTables {
+             shared: Shared::with_readers(
+                 self.index.clone(),
+                 readers,
+-                1,
++                &[manifest.context],
+                 tokens,
+                 manifest.context,
+                 manifest.device,
+diff --git a/helios/src/engram/reader.rs b/helios/src/engram/reader.rs
+index fcadb1a86251724f553f76874586f17ed64be7d2..ac6e179989a4535a262af6428f38675b598a27c7 100644
+--- a/helios/src/engram/reader.rs
++++ b/helios/src/engram/reader.rs
+@@ -28,8 +28,8 @@ mod windows;
+ const BLOCK: usize = 4096;
+ const CHUNK: usize = 64 << 10;
+ const DEPTH: usize = 128;
+-const LOAD_CHUNK: usize = 4 << 20;
+-const LOAD_READERS: usize = 4;
++const LOAD_CHUNK: usize = 8 << 20;
++const LOAD_READERS: usize = 16;
+ const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
+ const MAX_GATHER_THREADS: usize = 16;
+ const PREFETCH_DISTANCE: usize = 8;
+@@ -226,10 +226,48 @@ pub(crate) struct Resident {
+ struct ResidentMapping {
+     address: usize,
+     nbytes: usize,
++    raw_address: usize,
++    raw_nbytes: usize,
+ }
+ 
+ #[cfg(unix)]
+ impl ResidentMapping {
++    #[cfg(target_os = "linux")]
++    fn new_anonymous(nbytes: usize, thp: ThpAdvice) -> Result<Self> {
++        const HUGE: usize = 2 << 20;
++        let raw_nbytes = nbytes.saturating_add(HUGE);
++        let raw = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                raw_nbytes,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        if raw == libc::MAP_FAILED {
++            return Err(format!(
++                "map anonymous resident embedding table: {}",
++                std::io::Error::last_os_error()
++            )
++            .into());
++        }
++        let raw_address = raw as usize;
++        let address = (raw_address + HUGE - 1) & !(HUGE - 1);
++        let mapping = Self { address, nbytes, raw_address, raw_nbytes };
++        let advice = match thp {
++            ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
++            ThpAdvice::Default | ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
++        };
++        if let Some(advice) = advice {
++            unsafe {
++                libc::madvise(address as *mut libc::c_void, nbytes, advice);
++            }
++        }
++        Ok(mapping)
++    }
++
+     #[cfg(target_os = "linux")]
+     fn open_readonly_view(file: &File) -> std::io::Result<File> {
+         File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+@@ -290,7 +328,7 @@ impl ResidentMapping {
+             }
+             format!("map resident embedding table: {error}")
+         })?;
+-        let mapping = Self { address, nbytes };
++        let mapping = Self { address, nbytes, raw_address: address, raw_nbytes: nbytes };
+         #[cfg(target_os = "linux")]
+         if writable {
+             let advice = match thp {
+@@ -327,7 +365,7 @@ impl ResidentMapping {
+ #[cfg(unix)]
+ impl Drop for ResidentMapping {
+     fn drop(&mut self) {
+-        unsafe { libc::munmap(self.address as *mut libc::c_void, self.nbytes) };
++        unsafe { libc::munmap(self.raw_address as *mut libc::c_void, self.raw_nbytes) };
+     }
+ }
+ 
+@@ -600,12 +638,15 @@ impl Resident {
+             }
+             // The descriptor is newly created and owned exclusively until published.
+             let backing = unsafe { File::from_raw_fd(descriptor) };
++            #[cfg(not(target_os = "linux"))]
+             backing
+                 .set_len(extent as u64)
+                 .map_err(|e| format!("size resident embedding table: {e}"))?;
+             backing
+         };
+-        #[cfg(unix)]
++        #[cfg(target_os = "linux")]
++        let storage = ResidentMapping::new_anonymous(extent, thp)?;
++        #[cfg(all(unix, not(target_os = "linux")))]
+         let storage = ResidentMapping::new(&backing, extent, true, thp)?;
+         #[cfg(unix)]
+         let address = storage.address;
+diff --git a/helios/src/frontend/mod.rs b/helios/src/frontend/mod.rs
+index 9d775400e8b4b4db98a12d27b954a07fb6f4cd08..9854366bfa2b9f9d3cb706d6483778e7441deb76 100644
+--- a/helios/src/frontend/mod.rs
++++ b/helios/src/frontend/mod.rs
+@@ -1472,6 +1472,24 @@ impl Frontend {
+             }
+         }
+         let mut messages = messages.to_vec();
++        // Local opt-in for Hy4.1. Content remains ordinary text, not control tokens.
++        if context.get("tools").and_then(Json::as_array).is_some_and(|v| !v.is_empty())
++            && context.get("tool_choice").and_then(Json::as_str) != Some("none")
++            && self.template_source.contains("toolcalls_begin_token")
++            && self.template_source.contains(":opensource")
++            && std::env::var("HY41_NATIVE_TOOL_HINT").as_deref() == Ok("1")
++        {
++            const HINT: &str = "For a function call use the native format <tool_calls:opensource><tool_call:opensource>{function-name}<arg_key:opensource>{argument-name}</arg_key:opensource><arg_value:opensource>{value}</arg_value:opensource></tool_call:opensource></tool_calls:opensource>. Repeat the key and value pair for each parameter.";
++            if messages[0].get("role").and_then(Json::as_str) == Some("system") {
++                if let Some(text) = messages[0].get("content").and_then(Json::as_str)
++                    && !text.contains(HINT)
++                {
++                    messages[0]["content"] = Json::String(format!("{text}\n\n{HINT}"));
++                }
++            } else {
++                messages.insert(0, serde_json::json!({"role":"system", "content":HINT}));
++            }
++        }
+         let mut image_sources = Vec::new();
+         let mut image_checkpoint_hints = Vec::new();
+         let mut checkpoint_hints = Vec::new();
+diff --git a/helios/src/runtime_core/deployment_select.rs b/helios/src/runtime_core/deployment_select.rs
+index 5d2fd5f853abaddd04f3ee140476122c80199d8a..a99ee147d9eb359037878b8eacebce292865b0a8 100644
+--- a/helios/src/runtime_core/deployment_select.rs
++++ b/helios/src/runtime_core/deployment_select.rs
+@@ -1112,10 +1112,9 @@ fn table_staging_bytes(
+         .checked_mul(heads)
+         .and_then(|n| n.checked_mul(max_tokens))
+         .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+-    // Matches `engram::staging_bytes` (`STAGING_FRAMES = 2`, 4-byte readiness slot per frame).
++    // Shared payloads count once per host. Each local rank owns its readiness words.
+     payload
+-        .checked_add(4)
+-        .and_then(|n| n.checked_mul(2))
++        .checked_mul(2)
+         .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+ }
+ 
+@@ -1196,6 +1195,13 @@ fn extract_engram_profile(
+                     heads,
+                     max_tokens_all_ranks,
+                 )?;
++                if staging != 0 {
++                    for rank in rank_profiles.iter_mut() {
++                        rank.engram.staging_bytes = rank.engram.staging_bytes
++                            .checked_add(crate::engram::READY_BYTES_PER_RANK)
++                            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
++                    }
++                }
+                 profile.shared_staging_bytes = profile
+                     .shared_staging_bytes
+                     .checked_add(staging)
+@@ -1252,7 +1258,11 @@ fn extract_engram_profile(
+                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
+                 let heads = rank_engram_heads(rank, table);
+                 let tokens = rank_engram_max_tokens(rank);
+-                let staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
++                let mut staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
++                if staging != 0 {
++                    staging = staging.checked_add(crate::engram::READY_BYTES_PER_RANK)
++                        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
++                }
+                 rank_profile.engram.staging_bytes = rank_profile
+                     .engram
+                     .staging_bytes
+@@ -3706,6 +3716,7 @@ mod tests {
+             unpart.engram.shared_weight_bytes
+                 + unpart.engram.shared_scale_bytes
+                 + unpart.engram.shared_staging_bytes
++                + unpart.ranks.iter().map(|r| r.engram.staging_bytes).sum::<u64>()
+         );
+ 
+         // Partitioned TP2 splits weights/scales across rank 0 and rank 1 (~53.6 GiB per rank).
+diff --git a/helios/src/runtime_core/engram.rs b/helios/src/runtime_core/engram.rs
+index 51b0ad26b1d8f1fbceac0b162de87b3ed2dd5c9c..58df505d19ae4a58467d4430aafe58f85568b262 100644
+--- a/helios/src/runtime_core/engram.rs
++++ b/helios/src/runtime_core/engram.rs
+@@ -818,12 +818,12 @@ mod tests {
+         let (legacy_catalog, legacy_core) = decode_fixture(4, 24, true, true);
+         let legacy = decode(legacy_catalog, &archive, &[legacy_core], 0, 4).unwrap();
+         assert_eq!(legacy.tables[0].heads, 24);
+-        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384).unwrap();
++        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384, 1).unwrap();
+ 
+         let (compact_catalog, compact_core) = decode_fixture(4, 6, true, true);
+         let compact = decode(compact_catalog, &archive, &[compact_core], 0, 4).unwrap();
+         assert_eq!(compact.tables[0].heads, 6);
+-        let compact_staging = crate::engram::staging_bytes(&compact, 16384).unwrap();
++        let compact_staging = crate::engram::staging_bytes(&compact, 16384, 1).unwrap();
+         // 4x fewer staged payload bytes per frame (99.0 MiB -> 24.75 MiB at 16,384 tokens).
+         assert_eq!(legacy_staging, 2 * (103_809_024 + 4));
+         assert_eq!(compact_staging, 2 * (25_952_256 + 4));
+diff --git a/helios/src/runtime_core/event_tests.rs b/helios/src/runtime_core/event_tests.rs
+index 5ef3163b1b1ba8df3d41bd7fea48b8db1cecaf67..f76ee42eb6b06a62baa53010555a917cca5ff30b 100644
+--- a/helios/src/runtime_core/event_tests.rs
++++ b/helios/src/runtime_core/event_tests.rs
+@@ -154,7 +154,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
+         let shared = Shared::new(
+             tables,
+             &sources,
+-            1,
++            &[owner.execution_context() as usize],
+             4,
+             owner.context as usize,
+             0,
+diff --git a/helios/src/runtime_core/mod.rs b/helios/src/runtime_core/mod.rs
+index e1f5dc7d848026efa86a9f2fe8e4c2fc9652616b..c57e9797fd4b744be35b97f70cabf65883a6c496 100644
+--- a/helios/src/runtime_core/mod.rs
++++ b/helios/src/runtime_core/mod.rs
+@@ -958,6 +958,63 @@ impl NativeResources {
+         Ok(())
+     }
+ 
++    /// An optional placement file beside the executable selects page-aligned ranges
++    /// in a fixed allocation. CUDA graphs retain their original virtual addresses.
++    fn host_placement(core: &Core, rank: usize) -> Result<std::collections::HashMap<String, Vec<(usize, usize, bool)>>> {
++        #[derive(serde::Deserialize)]
++        #[serde(deny_unknown_fields)]
++        struct Placement {
++            #[serde(default)]
++            rank: Option<usize>,
++            allocation: String,
++            size_mib: usize,
++            host_ranges_mib: Vec<[usize; 2]>,
++        }
++        let path = std::env::current_exe()
++            .map_err(|e| invalid(format!("locating placement file: {e}")))?
++            .with_extension("placement.json");
++        let bytes = match std::fs::read(path) {
++            Ok(bytes) => bytes,
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
++            Err(e) => return Err(invalid(format!("reading placement file: {e}"))),
++        };
++        let plans: Vec<Placement> = serde_json::from_slice(&bytes)
++            .map_err(|e| invalid(format!("invalid placement file: {e}")))?;
++        const MIB: usize = 1 << 20;
++        let mut result = std::collections::HashMap::new();
++        for plan in plans {
++            if let Some(target_rank) = plan.rank && target_rank != rank {
++                continue;
++            }
++            let size = plan.size_mib.checked_mul(MIB).ok_or_else(|| invalid("placement size overflow"))?;
++            if !core.allocations.iter().any(|a| a.name == plan.allocation
++                && matches!(a.memory, Memory::Device) && a.address.is_some()
++                && a.sizing.is_none() && a.nbytes == size)
++            {
++                return Err(invalid("placement does not match a fixed device allocation"));
++            }
++            let mut cursor = 0;
++            let mut parts = Vec::new();
++            for [start, end] in plan.host_ranges_mib {
++                if start < cursor || start >= end || end > plan.size_mib || start % 2 != 0 || end % 2 != 0 {
++                    return Err(invalid("expected sorted, disjoint 2 MiB aligned placement ranges"));
++                }
++                if cursor < start {
++                    parts.push((cursor * MIB, (start - cursor) * MIB, false));
++                }
++                parts.push((start * MIB, (end - start) * MIB, true));
++                cursor = end;
++            }
++            if cursor < plan.size_mib {
++                parts.push((cursor * MIB, (plan.size_mib - cursor) * MIB, false));
++            }
++            if result.insert(plan.allocation, parts).is_some() {
++                return Err(invalid("duplicate allocation placement"));
++            }
++        }
++        Ok(result)
++    }
++
+     /// Split `allocate()` into device-only allocation so mapped-host VMA preparation and
+     /// pre-faulting can overlap with device weight loading.
+     unsafe fn allocate_device(&mut self, core: &Core, phase: &Phase) -> Result<()> {
+@@ -966,6 +1023,7 @@ impl NativeResources {
+         // Every CUDA resource is immediately retained by self for error cleanup.
+         unsafe {
+             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
++            let placement = Self::host_placement(core, self.rank)?;
+             let footprint = core
+                 .allocations
+                 .iter()
+@@ -977,7 +1035,10 @@ impl NativeResources {
+                             .is_some_and(|a| a.nbytes > 0)
+                 })
+                 .try_fold(0usize, |total, allocation| {
+-                    total.checked_add(allocation.nbytes)
++                    let device_bytes = placement.get(&allocation.name).map_or(allocation.nbytes, |parts| {
++                        parts.iter().filter(|p| !p.2).map(|p| p.1).sum()
++                    });
++                    total.checked_add(device_bytes)
+                 })
+                 .ok_or_else(|| invalid("core device footprint overflows address space"))?;
+             let free = self.available_memory()?;
+@@ -1011,62 +1072,68 @@ impl NativeResources {
+                 }
+                 let mut base = 0;
+                 let size = allocation.nbytes + allocation.alignment - 1;
+-                let address = if let Some(address) = allocation.address {
+-                    match allocation.memory {
+-                        Memory::Device => {
+-                            let properties = AllocationProperties {
+-                                kind: 1,
+-                                handles: 0,
+-                                location: Location {
+-                                    kind: 1,
+-                                    device: self.device,
+-                                },
+-                                windows: null_mut(),
+-                                flags: [0; 8],
+-                            };
+-                            let mut physical = 0;
+-                            driver.check(
+-                                "cuMemCreate",
+-                                (driver.physical_create)(
+-                                    &mut physical,
+-                                    allocation.nbytes,
+-                                    &properties,
+-                                    0,
+-                                ),
+-                            )?;
+-                            let mapped = (driver.map)(address, allocation.nbytes, 0, physical, 0);
+-                            (driver.physical_release)(physical);
+-                            driver.check("cuMemMap", mapped)?;
+-                        }
+-                        Memory::MappedHost => unreachable!(),
+-                        // The owning rank maps peer storage and grants this rank access.
+-                        Memory::Peer => {}
+-                    }
+-                    address
+-                } else {
+-                    driver.check("cuMemAlloc_v2", (driver.allocate)(&mut base, size))?;
+-                    (base + allocation.alignment as u64 - 1) & !(allocation.alignment as u64 - 1)
+-                };
+-                self.allocations.insert(
+-                    allocation.name.clone(),
+-                    Storage {
+-                        base,
++                if let Some(address) = allocation.address
++                    && matches!(allocation.memory, Memory::Device)
++                {
++                    let default = [(0, allocation.nbytes, false)];
++                    let parts = placement.get(&allocation.name)
++                        .map_or(default.as_slice(), Vec::as_slice);
++                    let storage = self.allocations.entry(allocation.name.clone()).or_insert(Storage {
++                        base: 0,
+                         address,
+                         nbytes: allocation.nbytes,
+                         memory: allocation.memory,
+-                        fixed: allocation.address.is_some(),
+-                        mappings: if allocation.address.is_some()
+-                            && matches!(allocation.memory, Memory::Device)
+-                        {
+-                            vec![(address, allocation.nbytes)]
++                        fixed: true,
++                        mappings: Vec::new(),
++                    });
++                    for &(offset, length, host) in parts {
++                        let location = if host {
++                            let mut node = -1;
++                            driver.check("cuDeviceGetAttribute(HOST_NUMA_ID)",
++                                (driver.device_attribute)(&mut node, 134, self.device))?;
++                            if node < 0 {
++                                return Err(invalid("host NUMA node unavailable"));
++                            }
++                            eprintln!("Rank {} maps {} MiB of {} on NUMA node {node}",
++                                self.rank, length >> 20, allocation.name);
++                            Location { kind: 3, device: node }
+                         } else {
+-                            Vec::new()
+-                        },
+-                    },
+-                );
+-                if allocation.address.is_some() && matches!(allocation.memory, Memory::Device) {
++                            Location { kind: 1, device: self.device }
++                        };
++                        let properties = AllocationProperties {
++                            kind: 1, handles: 0, location, windows: null_mut(), flags: [0; 8],
++                        };
++                        let mut physical = 0;
++                        driver.check("cuMemCreate",
++                            (driver.physical_create)(&mut physical, length, &properties, 0))?;
++                        let start = address + offset as u64;
++                        let mapped = (driver.map)(start, length, 0, physical, 0);
++                        (driver.physical_release)(physical);
++                        driver.check("cuMemMap", mapped)?;
++                        storage.mappings.push((start, length));
++                    }
+                     self.grant_storage_access(&allocation.name)?;
++                } else {
++                    let address = if let Some(address) = allocation.address {
++                        // Peer mappings belong to the exporting rank.
++                        address
++                    } else {
++                        driver.check("cuMemAlloc_v2", (driver.allocate)(&mut base, size))?;
++                        (base + allocation.alignment as u64 - 1) & !(allocation.alignment as u64 - 1)
++                    };
++                    self.allocations.insert(
++                        allocation.name.clone(),
++                        Storage {
++                            base,
++                            address,
++                            nbytes: allocation.nbytes,
++                            memory: allocation.memory,
++                            fixed: allocation.address.is_some(),
++                            mappings: Vec::new(),
++                        },
++                    );
+                 }
++                let address = self.allocations[&allocation.name].address;
+                 if allocation
+                     .stored_bytes()
+                     .saturating_add(core.strided_destination_bytes(&allocation.name))
+diff --git a/helios/src/runtime_core/model.rs b/helios/src/runtime_core/model.rs
+index 4a62c6a8aedaf92f51cd1453059681a91221aab9..a8d3f3ac3fc029f50eea84e784e3ee240a2661e8 100644
+--- a/helios/src/runtime_core/model.rs
++++ b/helios/src/runtime_core/model.rs
+@@ -924,7 +924,7 @@ impl NativeModel {
+                 .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
+         }).collect::<Result<Vec<_>>>()?;
+         let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
+-            |total, ((index, _), tokens)| total.checked_add(crate::engram::staging_bytes(index, *tokens)?)
++            |total, ((index, ranks), tokens)| total.checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
+                 .ok_or_else(|| invalid("embedding staging exceeds the memory budget")))?;
+         let prepared: crate::model::PreparedContract =
+             serde_json::from_value(server_config["model_contract"].clone())
+@@ -1420,6 +1420,10 @@ impl NativeModel {
+                         for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
+                             let first = ranks[0];
+                             let context = model.ranks[first].context as usize;
++                            // Preserve the group order used by Binding::rank, including subgroups.
++                            let rank_contexts: Vec<_> = ranks.iter()
++                                .map(|&local| model.ranks[local].execution_context() as usize)
++                                .collect();
+                             let device = devices[first];
+                             handles.push(
+                                 thread::Builder::new()
+@@ -1428,7 +1432,7 @@ impl NativeModel {
+                                         crate::engram::Shared::new(
+                                             index,
+                                             direct_files,
+-                                            ranks.len(),
++                                            &rank_contexts,
+                                             tokens,
+                                             context,
+                                             device,
+diff --git a/helios/src/runtime_core/selection.rs b/helios/src/runtime_core/selection.rs
+index f9624707f3c3aeadfccd1bc3e79e0705354d794c..98eeead9683a647761f3cf6c16eef502fea87bd6 100644
+--- a/helios/src/runtime_core/selection.rs
++++ b/helios/src/runtime_core/selection.rs
+@@ -360,7 +360,16 @@ impl LoadOptions {
+                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
+             }
+             let max_batch = generation_batch(&execution.graphs, enabled, active);
++            // Hy4.1 TP2 52-graph profile. Keep every vision and decoding shape.
++            let trim_hy4 = multi_rank && active == 4 && maximum == 2 && enabled
++                && !adaptive && execution.graphs.len() == 35
++                && ["prefill4096", "prefill2048", "prefill1024", "prefill512", "prefill256", "prefill128", "vision16384"]
++                    .iter().all(|name| execution.graphs.iter().any(|g| g.name == *name));
+             execution.graphs.retain(|graph| {
++                if trim_hy4 && graph.kind == "prefill"
++                    && matches!(graph.name.as_str(), "prefill256" | "prefill1024" | "prefill2048" | "prefill2560" | "prefill3072" | "prefill3584") {
++                    return false;
++                }
+                 within_batch_limit(graph, active, max_batch)
+                     && graph.speculation_enabled.is_none_or(|value| value == enabled)
+                     && (graph.kind != "decode" || !enabled)
+diff --git a/helios/src/scheduler/checkpoints.rs b/helios/src/scheduler/checkpoints.rs
+index eca20342d20991b1f920205035269e5d9e7a8eac..8b21b38498692ae221f9c970a3a398f6c11f9125 100644
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -126,6 +126,30 @@ fn cheaper(work: usize, nanos: u64, best: Option<(usize, u64)>) -> bool {
+     })
+ }
+ 
++// Prefer a measured graph size near the suffix. The split still has to pass
++// the scheduler's budget, snapshot constraints and retention checks.
++fn reusable_chunk_end(start: usize, prompt: usize, chunk: usize, stride: usize) -> Option<usize> {
++    if chunk == 0 || stride == 0 || prompt.saturating_sub(start) < 32768.max(chunk.saturating_mul(4)) {
++        return None;
++    }
++    let guard = (stride / 2).max(1);
++    let usable = (prompt - start).checked_sub(guard)?;
++    let cut = start + (usable / stride) * stride;
++    (cut > start && cut < prompt).then_some(cut)
++}
++
++#[cfg(test)]
++#[test]
++fn long_text_prefix_cut() {
++    assert_eq!(reusable_chunk_end(0, 41700, 4096, 512), Some(40960));
++    assert_eq!(reusable_chunk_end(0, 41728, 4096, 512), Some(41472));
++    assert_eq!(reusable_chunk_end(13, 32781, 4096, 512), Some(32269));
++    assert_eq!(reusable_chunk_end(13, 32780, 4096, 512), None);
++    assert_eq!(reusable_chunk_end(19, 1, 4096, 512), None);
++    assert_eq!(reusable_chunk_end(0, 8192, 0, 512), None);
++    assert_eq!(reusable_chunk_end(0, 131073, 4096, 0), None);
++}
++
+ impl LiveRequest {
+     pub(super) fn checkpoint_anchor(&self) -> usize {
+         self.message_boundaries
+@@ -801,6 +825,23 @@ impl RequestScheduler {
+         if start < request.prompt_tokens && request.prompt_tokens != anchor {
+             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+         }
++        // Price one optional suffix cut for long plain text, including templates
++        // where the last message boundary precedes the long material.
++        if !request.prompt_logprobs
++            && !request.message_boundaries.is_empty()
++            && request.image_slot.is_none()
++            && request.conditioned_windows.is_empty()
++            && request.prefill_spans.is_empty()
++            && let Some(chunk) = catalog.last().map(|entry| entry.capacity)
++            && let Some(stride) = catalog.iter().map(|entry| entry.capacity)
++                .find(|&n| n >= (chunk / 8).max(1))
++            && let Some(end) = reusable_chunk_end(start, request.prompt_tokens, chunk, stride)
++            && request.checkpoint_endpoint_eligible(end)
++            && !candidates.iter().any(|(pos, _)| pos.abs_diff(end) < stride / 2)
++            && anchor.abs_diff(end) >= stride / 2
++        {
++            candidates.push((end, RetentionRole::Message));
++        }
+         // The interval between accepted cuts is shared by every candidate inside it.
+         let mut between: Option<((usize, usize), Option<u64>)> = None;
+         for (endpoint, role) in candidates {
